@@ -78,8 +78,8 @@ Gemini Neon High 周额度消耗 17% （pro）
 
 ## 10
 
+实现三种超分辨率
 
-
-Gemini Neon High 周额度消耗 18% （pro）
-总token：44.66M
-预估费用：21.65＄
+Gemini Neon High 周额度消耗 24% （pro）
+总token：61M
+预估费用：28.9＄
