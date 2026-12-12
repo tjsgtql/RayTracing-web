@@ -8,6 +8,10 @@ export interface WebGPUPackedScene {
   materialBuffer: GPUBuffer;
   albedoAtlasTexture: GPUTexture;
   albedoAtlasView: GPUTextureView;
+  boundsMin: [number, number, number];
+  boundsMax: [number, number, number];
+  focusBoundsMin: [number, number, number];
+  focusBoundsMax: [number, number, number];
   vertexCount: number;
   indexCount: number;
   triangleCount: number;
@@ -50,6 +54,33 @@ export function buildWebGPUScene(
 ): WebGPUPackedScene {
   const t0 = performance.now();
   root.updateMatrixWorld(true);
+
+  // Compute scene AABB and a focused AABB excluding massive horizon ground planes (e.g., 1400m apron)
+  const fullBox = new THREE.Box3();
+  const focusBox = new THREE.Box3();
+  const tmpBox = new THREE.Box3();
+  root.traverse((obj) => {
+    if (!(obj as THREE.Mesh).isMesh) return;
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.geometry) return;
+    if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+    if (!mesh.geometry.boundingBox) return;
+    tmpBox.copy(mesh.geometry.boundingBox).applyMatrix4(mesh.matrixWorld);
+    fullBox.union(tmpBox);
+    if (mesh.name !== 'CampusHorizonGround') {
+      focusBox.union(tmpBox);
+    }
+  });
+  if (fullBox.isEmpty()) {
+    fullBox.set(new THREE.Vector3(-4, 0, -4), new THREE.Vector3(4, 5, 4));
+  }
+  if (focusBox.isEmpty()) {
+    focusBox.copy(fullBox);
+  }
+  const boundsMin: [number, number, number] = [fullBox.min.x, fullBox.min.y, fullBox.min.z];
+  const boundsMax: [number, number, number] = [fullBox.max.x, fullBox.max.y, fullBox.max.z];
+  const focusBoundsMin: [number, number, number] = [focusBox.min.x, focusBox.min.y, focusBox.min.z];
+  const focusBoundsMax: [number, number, number] = [focusBox.max.x, focusBox.max.y, focusBox.max.z];
 
   const generator = new StaticGeometryGenerator(root);
   generator.useGroups = true;
@@ -267,6 +298,10 @@ export function buildWebGPUScene(
     materialBuffer,
     albedoAtlasTexture,
     albedoAtlasView,
+    boundsMin,
+    boundsMax,
+    focusBoundsMin,
+    focusBoundsMax,
     vertexCount,
     indexCount,
     triangleCount,

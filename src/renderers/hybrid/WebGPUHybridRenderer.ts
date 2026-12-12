@@ -11,6 +11,14 @@ import {
   svgfTemporalWGSL,
 } from './shaders/svgfComputeShaders';
 import { hybridCompositeWGSL } from './shaders/compositeShader';
+import {
+  createDefaultDDGIConfig,
+  DDGIConfig,
+  DDGIVolume,
+} from '../ddgi/DDGIVolume';
+import { RasterShadowMap } from './RasterShadowMap';
+
+export type WebGPUGIBackend = 'hybrid' | 'ddgi';
 
 export type HybridViewMode =
   | 'final'
@@ -89,6 +97,8 @@ const OPENGL_TO_WEBGPU_Z = new THREE.Matrix4().set(
 );
 
 export class WebGPUHybridRenderer {
+  public giBackend: WebGPUGIBackend = 'hybrid';
+  public readonly ddgiConfig: DDGIConfig = createDefaultDDGIConfig();
   public readonly config: HybridConfig = {
     viewMode: 'final',
     enableShadow: true,
@@ -125,6 +135,8 @@ export class WebGPUHybridRenderer {
 
   private packedScene: WebGPUPackedScene | null = null;
   private atlasSampler!: GPUSampler;
+  private ddgiVolume: DDGIVolume | null = null;
+  private rasterShadowMap: RasterShadowMap | null = null;
 
   // Bind group layouts (explicit so rgba32float uses 'unfilterable-float' cleanly everywhere)
   private gbufBGL!: GPUBindGroupLayout;
@@ -185,6 +197,7 @@ export class WebGPUHybridRenderer {
   private needsHistoryReset = true;
   private lightDirtyUntil = 0;
   private lastDispatchCount = 0;
+  private lastRasterDrawCalls = 1;
 
   private lastCameraWorld = new THREE.Matrix4();
   private lastCameraProj = new THREE.Matrix4();
@@ -261,6 +274,13 @@ export class WebGPUHybridRenderer {
 
       this.createUniformBuffers();
       this.createPipelines();
+      this.ddgiVolume = new DDGIVolume(
+        this.device,
+        this.swapChainFormat,
+        this.rtSceneBGL,
+        this.ddgiConfig
+      );
+      this.rasterShadowMap = new RasterShadowMap(this.device);
 
       this.initialized = true;
       return true;
@@ -278,7 +298,7 @@ export class WebGPUHybridRenderer {
     this.rtAoUniformBuf = this.device.createBuffer({ size: 112, usage: uUsage });
     this.rtGiUniformBuf = this.device.createBuffer({ size: 112, usage: uUsage });
     this.rtSpecUniformBuf = this.device.createBuffer({ size: 112, usage: uUsage });
-    this.compositeUniformBuf = this.device.createBuffer({ size: 224, usage: uUsage });
+    this.compositeUniformBuf = this.device.createBuffer({ size: 304, usage: uUsage });
   }
 
   private createPipelines(): void {
@@ -428,6 +448,9 @@ export class WebGPUHybridRenderer {
         { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
         { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
         { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: 'cube' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
       ],
     });
     const compMod = dev.createShaderModule({ code: hybridCompositeWGSL });
@@ -472,7 +495,35 @@ export class WebGPUHybridRenderer {
       ],
     });
 
+    this.ddgiVolume?.setSceneBounds(
+      this.packedScene.focusBoundsMin,
+      this.packedScene.focusBoundsMax
+    );
+    this.rasterShadowMap?.setSceneBounds(
+      this.packedScene.focusBoundsMin,
+      this.packedScene.focusBoundsMax
+    );
+
     this.resetHistory(false);
+  }
+
+  public getLastRasterDrawCalls(): number {
+    return this.lastRasterDrawCalls;
+  }
+
+  public resetDDGIProbes(): void {
+    this.ddgiVolume?.resetProbes();
+  }
+
+  public getDDGIStats(): { probes: number; raysPerProbe: number; grid: [number, number, number] } {
+    if (!this.ddgiVolume) {
+      return { probes: 0, raysPerProbe: this.ddgiConfig.raysPerProbe, grid: [0, 0, 0] };
+    }
+    return {
+      probes: this.ddgiVolume.getTotalProbeCount(),
+      raysPerProbe: this.ddgiConfig.raysPerProbe,
+      grid: this.ddgiVolume.getGridCounts(),
+    };
   }
 
   public resetHistory(lightOnly = false): void {
@@ -973,6 +1024,7 @@ export class WebGPUHybridRenderer {
 
     this.frameCounter++;
     this.lastDispatchCount = 0;
+    this.lastRasterDrawCalls = 1;
 
     const prevIdx = this.pingPongIndex;
     const currIdx = 1 - this.pingPongIndex;
@@ -980,6 +1032,43 @@ export class WebGPUHybridRenderer {
     const prevGBuf = this.gBuffers[prevIdx];
 
     const encoder = this.device.createCommandEncoder();
+
+    const viewMode = this.config.viewMode;
+    const isDDGI = this.giBackend === 'ddgi' && this.ddgiVolume !== null;
+    const shadowModeInt = isDDGI
+      ? this.ddgiConfig.shadowMode === 'rt'
+        ? 1
+        : this.ddgiConfig.shadowMode === 'raster'
+          ? 2
+          : 0
+      : this.config.enableShadow
+        ? 1
+        : 0;
+    const aoEnabled = isDDGI ? this.ddgiConfig.enableAO : this.config.enableAO;
+    const specModeInt = isDDGI
+      ? this.ddgiConfig.specularMode === 'rt'
+        ? 1
+        : this.ddgiConfig.specularMode === 'raster_env'
+          ? 2
+          : 0
+      : this.config.enableSpecular
+        ? 1
+        : 0;
+
+    // =========================================================================
+    // STAGE 0 (Optional): Hardware Rasterized Shadow Map Pass (Zero Ray Tracing)
+    // =========================================================================
+    if (
+      shadowModeInt === 2 &&
+      this.rasterShadowMap &&
+      (viewMode === 'final' || viewMode === 'rt_shadow')
+    ) {
+      this.lastRasterDrawCalls += this.rasterShadowMap.render(
+        encoder,
+        this.packedScene,
+        lightConfig
+      );
+    }
 
     // =========================================================================
     // STAGE 1: Hardware Rasterization G-Buffer Pass (1 Draw Call)
@@ -1028,22 +1117,21 @@ export class WebGPUHybridRenderer {
     gbufPass.end();
 
     // =========================================================================
-    // STAGE 2: Independent Ray Tracing Compute Passes (True Pipeline-Level Toggles!)
+    // STAGE 2: Independent Ray Tracing / DDGI Compute Passes
     // =========================================================================
     const fullWgX = Math.ceil(this.fullWidth / 8);
     const fullWgY = Math.ceil(this.fullHeight / 8);
     const giWgX = Math.ceil(this.giWidth / 8);
     const giWgY = Math.ceil(this.giHeight / 8);
 
-    const viewMode = this.config.viewMode;
     const needShadow =
-      this.config.enableShadow && (viewMode === 'final' || viewMode === 'rt_shadow');
+      shadowModeInt === 1 && (viewMode === 'final' || viewMode === 'rt_shadow');
     const needAO =
-      this.config.enableAO && (viewMode === 'final' || viewMode === 'rt_ao');
+      aoEnabled && (viewMode === 'final' || viewMode === 'rt_ao');
     const needGI =
       this.config.enableGI && (viewMode === 'final' || viewMode === 'rt_gi');
     const needSpec =
-      this.config.enableSpecular && (viewMode === 'final' || viewMode === 'rt_specular');
+      specModeInt === 1 && (viewMode === 'final' || viewMode === 'rt_specular');
 
     const dispatchRT = (
       pipeline: GPUComputePipeline,
@@ -1098,7 +1186,7 @@ export class WebGPUHybridRenderer {
       );
     }
 
-    if (needGI) {
+    if (needGI && !isDDGI) {
       dispatchRT(
         this.rtGiPipeline,
         this.rtGiUniformBuf,
@@ -1107,6 +1195,21 @@ export class WebGPUHybridRenderer {
         this.giHeight,
         giWgX,
         giWgY
+      );
+    }
+
+    if (isDDGI && (needGI || this.ddgiConfig.showProbes)) {
+      this.lastDispatchCount += this.ddgiVolume!.updateAndSample(
+        encoder,
+        this.rtSceneBindGroup,
+        currGBuf.posDepthView,
+        currGBuf.normalRoughView,
+        camera,
+        lightConfig,
+        this.fullWidth,
+        this.fullHeight,
+        lightMoving,
+        this.config.exposure
       );
     }
 
@@ -1162,7 +1265,9 @@ export class WebGPUHybridRenderer {
     }
 
     let finalGiView: GPUTextureView = this.giRawView;
-    if (needGI) {
+    if (isDDGI) {
+      finalGiView = this.ddgiVolume!.getOutputView() ?? this.giRawView;
+    } else if (needGI) {
       if (this.config.enableSVGF) {
         finalGiView = this.runSVGFChannel(
           encoder,
@@ -1210,60 +1315,70 @@ export class WebGPUHybridRenderer {
     // =========================================================================
     // STAGE 4: PBR Hybrid Composite & ACES Display Render Pass
     // =========================================================================
-    const compAb = new ArrayBuffer(224);
+    const compAb = new ArrayBuffer(304);
     const cf32 = new Float32Array(compAb);
     const cu32 = new Uint32Array(compAb);
 
     cf32.set(camera.matrixWorld.elements, 0);
     cf32.set(camera.projectionMatrixInverse.elements, 16);
+    if (this.rasterShadowMap) {
+      cf32.set(this.rasterShadowMap.state.dirViewProj.elements, 32);
+    }
 
     this.lightColorLinear.set(lightConfig.color);
     const isSun = lightConfig.type === 'sun';
-    // lightPos_rad
+    // lightPos_rad (offset 192 -> f32[48..51])
     if (isSun) {
       const azim = THREE.MathUtils.degToRad(lightConfig.sunAzimuth);
       const elev = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(lightConfig.sunElevation, 2, 89));
       const cosE = Math.cos(elev);
-      cf32[32] = cosE * Math.sin(azim);
-      cf32[33] = Math.sin(elev);
-      cf32[34] = cosE * Math.cos(azim);
-      cf32[35] = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(lightConfig.sunAngularRadius, 0.15, 12));
+      cf32[48] = cosE * Math.sin(azim);
+      cf32[49] = Math.sin(elev);
+      cf32[50] = cosE * Math.cos(azim);
+      cf32[51] = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(lightConfig.sunAngularRadius, 0.15, 12));
     } else {
-      cf32[32] = lightConfig.x;
-      cf32[33] = lightConfig.y;
-      cf32[34] = lightConfig.z;
-      cf32[35] = lightConfig.radius;
+      cf32[48] = lightConfig.x;
+      cf32[49] = lightConfig.y;
+      cf32[50] = lightConfig.z;
+      cf32[51] = lightConfig.radius;
     }
 
-    // lightCol_int
-    cf32[36] = this.lightColorLinear.r;
-    cf32[37] = this.lightColorLinear.g;
-    cf32[38] = this.lightColorLinear.b;
-    cf32[39] = lightConfig.intensity;
+    // lightCol_int (offset 208 -> f32[52..55])
+    cf32[52] = this.lightColorLinear.r;
+    cf32[53] = this.lightColorLinear.g;
+    cf32[54] = this.lightColorLinear.b;
+    cf32[55] = lightConfig.intensity;
 
-    // resInfo
-    cu32[40] = this.fullWidth;
-    cu32[41] = this.fullHeight;
-    cu32[42] = this.giWidth;
-    cu32[43] = this.giHeight;
+    // resInfo (offset 224 -> u32[56..59])
+    cu32[56] = this.fullWidth;
+    cu32[57] = this.fullHeight;
+    cu32[58] = this.giWidth;
+    cu32[59] = this.giHeight;
 
-    // toggles
-    cu32[44] = this.config.enableShadow ? 1 : 0;
-    cu32[45] = this.config.enableAO ? 1 : 0;
-    cu32[46] = this.config.enableGI ? 1 : 0;
-    cu32[47] = this.config.enableSpecular ? 1 : 0;
+    // toggles (offset 240 -> u32[60..63])
+    cu32[60] = shadowModeInt;
+    cu32[61] = aoEnabled ? 1 : 0;
+    cu32[62] = this.config.enableGI ? 1 : 0;
+    cu32[63] = specModeInt;
 
-    // view_scene: viewMode, lightType (0=point, 1=sun), skyMode (0=studio, 1=daylight), cloudCoverage*1000
-    cu32[48] = HYBRID_VIEW_TO_INT[this.config.viewMode];
-    cu32[49] = isSun ? 1 : 0;
-    cu32[50] = lightConfig.skyMode === 'daylight' ? 1 : 0;
-    cu32[51] = Math.round(THREE.MathUtils.clamp(lightConfig.cloudCoverage, 0, 1) * 1000);
+    // view_scene (offset 256 -> u32[64..67])
+    cu32[64] = HYBRID_VIEW_TO_INT[this.config.viewMode];
+    cu32[65] = isSun ? 1 : 0;
+    cu32[66] = lightConfig.skyMode === 'daylight' ? 1 : 0;
+    cu32[67] = Math.round(THREE.MathUtils.clamp(lightConfig.cloudCoverage, 0, 1) * 1000);
 
-    // params: aoStrength, giIntensity, envIntensity, exposure
-    cf32[52] = this.config.aoStrength;
-    cf32[53] = this.config.giIntensity;
-    cf32[54] = lightConfig.skyIntensity;
-    cf32[55] = this.config.exposure;
+    // params (offset 272 -> f32[68..71]): aoStrength, giIntensity, envIntensity, exposure
+    cf32[68] = this.config.aoStrength;
+    cf32[69] = isDDGI ? this.ddgiConfig.giIntensity : this.config.giIntensity;
+    cf32[70] = lightConfig.skyIntensity;
+    cf32[71] = this.config.exposure;
+
+    // shadowParams (offset 288 -> f32[72..75])
+    const rs = this.rasterShadowMap!.state;
+    cf32[72] = rs.dirTexelSize;
+    cf32[73] = rs.dirBias;
+    cf32[74] = rs.pointNear;
+    cf32[75] = rs.pointFar;
 
     this.device.queue.writeBuffer(this.compositeUniformBuf, 0, compAb);
 
@@ -1278,6 +1393,9 @@ export class WebGPUHybridRenderer {
         { binding: 5, resource: finalShadowAoView },
         { binding: 6, resource: finalGiView },
         { binding: 7, resource: finalSpecView },
+        { binding: 8, resource: this.rasterShadowMap!.dirView },
+        { binding: 9, resource: this.rasterShadowMap!.pointCubeView },
+        { binding: 10, resource: this.rasterShadowMap!.compSampler },
       ],
     });
 
@@ -1297,6 +1415,21 @@ export class WebGPUHybridRenderer {
     compPass.draw(3);
     compPass.end();
 
+    // STAGE 5: Optional 3D DDGI Debug Probe Spheres Overlay
+    if (isDDGI && this.ddgiConfig.showProbes && viewMode !== 'gbuffer') {
+      this.ddgiVolume!.renderDebugProbes(
+        encoder,
+        swapView,
+        currGBuf.posDepthView,
+        this.canvas.width,
+        this.canvas.height,
+        this.fullWidth,
+        this.fullHeight,
+        this.currViewProj,
+        this.config.exposure
+      );
+    }
+
     this.device.queue.submit([encoder.finish()]);
 
     // Save state for next frame's Temporal Reprojection
@@ -1306,6 +1439,8 @@ export class WebGPUHybridRenderer {
   }
 
   public dispose(): void {
+    this.ddgiVolume?.dispose();
+    this.rasterShadowMap?.dispose();
     this.packedScene?.dispose();
     this.disposeSizeDependentResources();
     this.gbufUniformBuf?.destroy();

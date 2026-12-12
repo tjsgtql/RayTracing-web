@@ -14,14 +14,16 @@ const PI : f32 = 3.14159265358979323846;
 const INV_PI : f32 = 0.31830988618379067154;
 
 struct CompositeUniforms {
-  cameraWorld   : mat4x4<f32>,
-  cameraInvProj : mat4x4<f32>,
-  lightPos_rad  : vec4<f32>, // point: xyz=pos, w=radius; sun: xyz=dirToSun, w=angularRadiusRad
-  lightCol_int  : vec4<f32>, // rgb = linearColor, w = intensity
-  resInfo       : vec4<u32>, // xy = fullRes, zw = giRes
-  toggles       : vec4<u32>, // x = enableShadow, y = enableAO, z = enableGI, w = enableSpec
-  view_scene    : vec4<u32>, // x = viewMode (0..5), y = lightType (0=point, 1=sun), z = skyMode (0=studio, 1=daylight), w = cloudCoverage*1000
-  params        : vec4<f32>, // x = aoStrength, y = giIntensity, z = envIntensity, w = exposure
+  cameraWorld    : mat4x4<f32>,
+  cameraInvProj  : mat4x4<f32>,
+  shadowViewProj : mat4x4<f32>,
+  lightPos_rad   : vec4<f32>, // point: xyz=pos, w=radius; sun: xyz=dirToSun, w=angularRadiusRad
+  lightCol_int   : vec4<f32>, // rgb = linearColor, w = intensity
+  resInfo        : vec4<u32>, // xy = fullRes, zw = giRes
+  toggles        : vec4<u32>, // x = shadowMode (0=off,1=RT,2=Raster), y = enableAO, z = enableGI, w = specMode (0=off,1=RT,2=RasterEnv)
+  view_scene     : vec4<u32>, // x = viewMode (0..5), y = lightType (0=point, 1=sun), z = skyMode (0=studio, 1=daylight), w = cloudCoverage*1000
+  params         : vec4<f32>, // x = aoStrength, y = giIntensity, z = envIntensity, w = exposure
+  shadowParams   : vec4<f32>, // x = dirTexelSize, y = dirBias, z = pointNear, w = pointFar
 };
 
 struct MaterialData {
@@ -38,6 +40,9 @@ struct MaterialData {
 @group(0) @binding(5) var uShadowAoTex       : texture_2d<f32>;
 @group(0) @binding(6) var uGiTex             : texture_2d<f32>;
 @group(0) @binding(7) var uSpecTex           : texture_2d<f32>;
+@group(0) @binding(8) var uDirShadowMap      : texture_depth_2d;
+@group(0) @binding(9) var uPointShadowCube   : texture_depth_cube;
+@group(0) @binding(10) var uShadowSampler    : sampler_comparison;
 
 struct VSOut {
   @builtin(position) pos : vec4<f32>,
@@ -148,7 +153,7 @@ fn sampleBilateral(
   centerMat : f32
 ) -> vec3<f32> {
   let fullRes = uComp.resInfo.xy;
-  let sigRes = uComp.resInfo.zw;
+  let sigRes = textureDimensions(sigTex);
 
   if (fullRes.x == sigRes.x && fullRes.y == sigRes.y) {
     return textureLoad(sigTex, fullCoord, 0).rgb;
@@ -351,6 +356,83 @@ fn acesFilm(x : vec3<f32>) -> vec3<f32> {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn sampleRasterShadow(worldPos : vec3<f32>, N : vec3<f32>) -> f32 {
+  let isSun = uComp.view_scene.y == 1u;
+  if (isSun) {
+    let L = normalize(uComp.lightPos_rad.xyz);
+    let ndl = dot(N, L);
+    if (ndl <= 0.0) { return 0.0; }
+
+    let normalOffset = select(0.03, 0.35, uComp.view_scene.z == 1u) * (1.0 - ndl * 0.6);
+    let p = worldPos + N * normalOffset;
+    let clip = uComp.shadowViewProj * vec4<f32>(p, 1.0);
+    let ndc = clip.xyz / max(clip.w, 1e-6);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+      return 1.0;
+    }
+
+    let texel = uComp.shadowParams.x * 1.4;
+    let bias = uComp.shadowParams.y * (1.0 + 1.2 * (1.0 - ndl));
+    let refZ = ndc.z - bias;
+
+    var sum = 0.0;
+    for (var dy = -1; dy <= 1; dy += 1) {
+      for (var dx = -1; dx <= 1; dx += 1) {
+        let tapUv = uv + vec2<f32>(f32(dx), f32(dy)) * texel;
+        sum += textureSampleCompareLevel(uDirShadowMap, uShadowSampler, tapUv, refZ);
+      }
+    }
+    return sum / 9.0;
+  }
+
+  // Omnidirectional Point Light Cube Shadow Map with soft 5-tap PCF
+  let lightPos = uComp.lightPos_rad.xyz;
+  let toL = lightPos - worldPos;
+  let ndl = dot(N, normalize(toL));
+  if (ndl <= 0.0) { return 0.0; }
+
+  let p = worldPos + N * (0.035 * (1.0 - ndl * 0.5));
+  let lightToFrag = p - lightPos;
+  let absV = abs(lightToFrag);
+  let localZ = max(absV.x, max(absV.y, absV.z));
+  let nearP = uComp.shadowParams.z;
+  let farP = uComp.shadowParams.w;
+  if (localZ <= nearP || localZ >= farP) {
+    return 1.0;
+  }
+
+  let refZ = (farP / (farP - nearP)) * (1.0 - nearP / localZ) - 0.0022;
+  let spread = 0.018 * localZ;
+
+  var vis = textureSampleCompareLevel(uPointShadowCube, uShadowSampler, lightToFrag, refZ);
+  vis += textureSampleCompareLevel(uPointShadowCube, uShadowSampler, lightToFrag + vec3<f32>(spread, 0.0, 0.0), refZ);
+  vis += textureSampleCompareLevel(uPointShadowCube, uShadowSampler, lightToFrag - vec3<f32>(spread, 0.0, 0.0), refZ);
+  vis += textureSampleCompareLevel(uPointShadowCube, uShadowSampler, lightToFrag + vec3<f32>(0.0, spread, 0.0), refZ);
+  vis += textureSampleCompareLevel(uPointShadowCube, uShadowSampler, lightToFrag + vec3<f32>(0.0, 0.0, spread), refZ);
+  return vis * 0.2;
+}
+
+fn evalRasterEnvSpecular(
+  N : vec3<f32>, V : vec3<f32>, roughness : f32, giIrr : vec3<f32>
+) -> vec3<f32> {
+  let R = reflect(-V, N);
+  let roughT = smoothstep(0.08, 0.82, roughness);
+
+  if (uComp.view_scene.z == 1u) {
+    // Outdoor daylight: blend procedural sunny sky reflection with DDGI probe bounce by roughness
+    let skyRefl = evalSky(R);
+    let skyAtten = mix(0.42, 1.0, smoothstep(-0.25, 0.35, R.y));
+    return mix(skyRefl * skyAtten, giIrr, roughT);
+  }
+
+  // Indoor studio: probe irradiance carries wall color bleeding + soft upward/room sheen
+  let roomBase = max(giIrr * 1.15, vec3<f32>(0.02));
+  let ceilingTint = mix(vec3<f32>(0.65), vec3<f32>(1.35), clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
+  return mix(roomBase * ceilingTint, giIrr, roughT);
+}
+
 fn toSRGB(linear : vec3<f32>) -> vec3<f32> {
   return pow(max(linear, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
 }
@@ -432,7 +514,12 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
   }
 
   let shadowAo = textureLoad(uShadowAoTex, coord, 0);
-  let rtShadow = select(1.0, clamp(shadowAo.r, 0.0, 1.0), uComp.toggles.x != 0u);
+  var rtShadow = 1.0;
+  if (uComp.toggles.x == 1u) {
+    rtShadow = clamp(shadowAo.r, 0.0, 1.0);
+  } else if (uComp.toggles.x == 2u) {
+    rtShadow = sampleRasterShadow(worldPos, N);
+  }
   let rtAO = select(1.0, clamp(shadowAo.g, 0.0, 1.0), uComp.toggles.y != 0u);
 
   // --- View Mode 1: RT Soft Shadows Only ---
@@ -460,16 +547,17 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
     return vec4<f32>(toSRGB(acesFilm(giDisplay * exposure)), 1.0);
   }
 
-  let specIrr = select(
-    vec3<f32>(0.0),
-    max(sampleBilateral(uSpecTex, in.uv, coord, worldPos, N, linearDepth, matId), vec3<f32>(0.0)),
-    uComp.toggles.w != 0u
-  );
-
   let V = normalize(camOrigin - worldPos);
   let NdotV = max(dot(N, V), 1e-4);
   let F0 = mix(vec3<f32>(0.04), albedo, metalness);
   let Fenv = fresnelSchlickRoughness(NdotV, F0, roughness);
+
+  var specIrr = vec3<f32>(0.0);
+  if (uComp.toggles.w == 1u) {
+    specIrr = max(sampleBilateral(uSpecTex, in.uv, coord, worldPos, N, linearDepth, matId), vec3<f32>(0.0));
+  } else if (uComp.toggles.w == 2u) {
+    specIrr = evalRasterEnvSpecular(N, V, roughness, giIrr * uComp.params.y);
+  }
 
   // --- View Mode 4: RT Specular Reflection Only ---
   if (viewMode == 4u) {

@@ -66,3 +66,12 @@ Gemini Neon High 周额度消耗 11% （pro）
 Gemini Neon High 周额度消耗 14% （pro）
 总token：34.11M
 预估费用：16＄
+
+
+## 阶段九
+
+DDGI 光照探针
+
+Gemini Neon High 周额度消耗 14.5% （pro）
+总token：39.36M
+预估费用：19.71＄
