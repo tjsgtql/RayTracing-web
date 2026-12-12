@@ -42,3 +42,19 @@ Gemini Neon High 周额度消耗 7% （pro）
 Gemini Neon High 周额度消耗 8% （pro）
 总token：17.24M
 预估费用：7.91＄
+
+## 阶段六
+
+园区建模
+
+Gemini Neon High 周额度消耗 10% （pro）
+总token：19.58M
+预估费用：9.83＄
+
+## 阶段七
+
+园区精修
+
+Gemini Neon High 周额度消耗 11% （pro）
+总token：22.11M
+预估费用：11.19＄
