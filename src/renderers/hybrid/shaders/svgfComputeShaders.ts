@@ -74,12 +74,12 @@ fn validatePrevTap(
   if (abs(prevMat - currMatId) > 0.5) { return r; }
 
   let prevN = textureLoad(uPrevNormalRough, tapFull, 0).xyz;
-  if (dot(currNormal, prevN) < 0.88) { return r; }
+  if (dot(currNormal, prevN) < 0.78) { return r; }
 
   let delta = currWorldPos - prevPD.xyz;
   let dist3d = length(delta);
   let planeDist = abs(dot(delta, currNormal));
-  if (dist3d > max(0.09, 0.04 * currDepth) || planeDist > max(0.03, 0.018 * currDepth)) {
+  if (dist3d > max(0.12, 0.05 * currDepth) || planeDist > max(0.05, 0.025 * currDepth)) {
     return r;
   }
 

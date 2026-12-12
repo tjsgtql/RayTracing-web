@@ -68,15 +68,18 @@ fn rand(seed : ptr<function, u32>) -> f32 {
   return f32(*seed) * (1.0 / 4294967296.0);
 }
 
-fn ign(pixelPos : vec2<f32>) -> f32 {
-  return fract(52.9829189 * fract(dot(pixelPos, vec2<f32>(0.06711056, 0.00583715))));
-}
-
+// --- True 2D Orthogonal Low-Discrepancy Sampler (Independent 2D PCG Hash + Roberts R2) ---
+// Each pixel gets two statistically independent random offsets (rx, ry), eliminating
+// spatial waves / "drifting smoke" artifacts while preserving R2 temporal quasi-Monte Carlo convergence.
 fn sampleBlueR2(pixelPos : vec2<f32>, sampleIdx : u32, dimOffset : f32) -> vec2<f32> {
-  let r2 = vec2<f32>(0.7548776662, 0.5698402910);
-  let i1 = ign(pixelPos + vec2<f32>(17.0, 31.0) * dimOffset);
-  let i2 = ign(pixelPos + vec2<f32>(43.0, 13.0) * dimOffset + vec2<f32>(5.588238, 11.17647));
-  return fract(vec2<f32>(i1, i2) + r2 * f32(sampleIdx));
+  let px = u32(pixelPos.x);
+  let py = u32(pixelPos.y);
+  let dim = u32(dimOffset + 0.5);
+  let h1 = pcgHash(px * 1973u + py * 9277u + dim * 26699u + 13u);
+  let h2 = pcgHash(px * 7919u + py * 4999u + dim * 104729u + 37u);
+  let offset = vec2<f32>(f32(h1), f32(h2)) * (1.0 / 4294967296.0);
+  let r2 = vec2<f32>(0.7548776662466927, 0.5698402909980532);
+  return fract(offset + r2 * f32(sampleIdx));
 }
 
 // --- Orthonormal Basis & Hemisphere Samplers ---
@@ -150,7 +153,7 @@ fn intersectTriangle(
   let t = dot(ao, norm) * invDet;
   let w = 1.0 - u - v;
   let eps = 1e-5;
-  if (t > 0.0 && t < maxDist && u >= -eps && v >= -eps && w >= -eps) {
+  if (t > 1e-3 && t < maxDist && u >= -eps && v >= -eps && w >= -eps) {
     return vec4<f32>(t, u, v, select(-1.0, 1.0, det >= 0.0));
   }
   return vec4<f32>(-1.0);
@@ -366,8 +369,10 @@ fn sampleMainLightShadow(hitPos : vec3<f32>, normal : vec3<f32>, uSample : vec2<
     return vec2<f32>(0.0, 0.0);
   }
 
-  let origin = hitPos + normal * 0.003;
-  let occluded = bvhIntersectAnyHit(origin, lightDir, maxRayDist);
+  let viewDist = length(hitPos - uRT.cameraPos_frame.xyz);
+  let bias = max(0.014, 0.0028 * viewDist);
+  let origin = hitPos + normal * bias;
+  let occluded = bvhIntersectAnyHit(origin, lightDir, max(maxRayDist - bias, 0.0));
   if (occluded) {
     return vec2<f32>(0.0, 0.0);
   }
@@ -447,7 +452,8 @@ fn traceAO(@builtin(global_invocation_id) gid : vec3<u32>) {
   let spp = max(uRT.rtCounts.y, 1u);
   let pixF = vec2<f32>(gid.xy);
 
-  let origin = worldPos + normal * 0.003;
+  let bias = max(0.014, 0.0028 * posDepth.w);
+  let origin = worldPos + normal * bias;
   var aoSum = 0.0;
   for (var s = 0u; s < spp; s += 1u) {
     let u = sampleBlueR2(pixF, frame * spp + s, 1.0);
@@ -488,9 +494,10 @@ fn traceGI(@builtin(global_invocation_id) gid : vec3<u32>) {
   var seed = pcgHash(gid.x + gid.y * 65537u + frame * 16777619u);
   var giSum = vec3<f32>(0.0);
 
+  let primaryBias = max(0.014, 0.0028 * posDepth.w);
   for (var s = 0u; s < spp; s += 1u) {
     let u0 = sampleBlueR2(pixF, frame * spp + s, 2.0);
-    var rayOrigin = primaryPos + primaryNormal * 0.003;
+    var rayOrigin = primaryPos + primaryNormal * primaryBias;
     var rayDir = sampleCosineHemisphere(primaryNormal, u0);
     // Cosine hemisphere PDF = cos(theta)/PI; combined with Lambertian BRDF (1/PI * cos(theta)),
     // the PI cancels out so incoming diffuse irradiance weight starts at 1.0!
@@ -580,7 +587,8 @@ fn traceSpecular(@builtin(global_invocation_id) gid : vec3<u32>) {
     return;
   }
 
-  let rayOrigin = primaryPos + primaryNormal * 0.003;
+  let specBias = max(0.014, 0.0028 * posDepth.w);
+  let rayOrigin = primaryPos + primaryNormal * specBias;
   let hit = bvhIntersectClosest(rayOrigin, rayDir);
 
   let lightPos = uRT.lightPos_radius.xyz;

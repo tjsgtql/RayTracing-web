@@ -72,21 +72,17 @@ float rand(inout uint seed) {
   return float(seed) * (1.0 / 4294967296.0);
 }
 
-// --- Spatio-Temporal Blue-Noise-like Low Discrepancy Sequence (IGN + R2) ---
-// Interleaved Gradient Noise (Jimenez 2014) pushes spatial error to high frequencies
-// so Atrous / SVGF filters clean it up 2-3x faster than white noise.
-float interleavedGradientNoise(vec2 pixelPos) {
-  vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
-  return fract(magic.z * fract(dot(pixelPos, magic.xy)));
-}
-
+// --- True 2D Orthogonal Low-Discrepancy Sampler (Independent 2D PCG Hash + Roberts R2) ---
+// Avoids 1D IGN correlation artifacts while keeping quasi-Monte Carlo convergence speed.
 vec2 sampleBlueR2(vec2 pixelPos, int sampleIdx, int dimOffset) {
-  // Martin Roberts R2 quasirandom sequence constants
+  uint px = uint(pixelPos.x);
+  uint py = uint(pixelPos.y);
+  uint dim = uint(dimOffset);
+  uint h1 = pcgHash(px * 1973u + py * 9277u + dim * 26699u + 13u);
+  uint h2 = pcgHash(px * 7919u + py * 4999u + dim * 104729u + 37u);
+  vec2 offset = vec2(float(h1), float(h2)) * (1.0 / 4294967296.0);
   const vec2 r2 = vec2(0.7548776662466927, 0.5698402909980532);
-  float ign1 = interleavedGradientNoise(pixelPos + float(dimOffset) * vec2(17.0, 31.0));
-  float ign2 = interleavedGradientNoise(pixelPos + float(dimOffset) * vec2(43.0, 13.0) + vec2(5.588238, 11.17647));
-  float t = float(sampleIdx);
-  return fract(vec2(ign1, ign2) + r2 * t);
+  return fract(offset + r2 * float(sampleIdx));
 }
 
 // --- Fast Any-Hit BVH Traversal for Shadow & AO Rays ---

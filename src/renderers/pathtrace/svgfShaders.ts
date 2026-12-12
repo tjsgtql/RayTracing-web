@@ -86,7 +86,7 @@ bool isReprojectionValid(
   if (abs(prevAlbedoMat.a - currMatId) > 0.5) return false;
 
   vec3 prevNormal = prevND.xyz;
-  if (dot(currNormal, prevNormal) < 0.88) return false;
+  if (dot(currNormal, prevNormal) < 0.78) return false;
 
   vec3 prevWorldPos = reconstructWorldPos(
     vec2(tapCoord) + 0.5, uResolution, uPrevCameraWorldMatrix, uPrevCameraInvProjMatrix, prevDepth
@@ -96,8 +96,8 @@ bool isReprojectionValid(
   float dist3d = length(delta);
   float planeDist = abs(dot(delta, currNormal));
 
-  float distThresh = max(0.08, 0.035 * currDepth);
-  float planeThresh = max(0.025, 0.015 * currDepth);
+  float distThresh = max(0.12, 0.05 * currDepth);
+  float planeThresh = max(0.05, 0.025 * currDepth);
   if (dist3d > distThresh || planeDist > planeThresh) {
     return false;
   }

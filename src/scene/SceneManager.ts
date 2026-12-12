@@ -207,7 +207,7 @@ export class SceneManager {
 
     // 2. Brushed Gold Metallic Sphere
     const metalSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(0.85, 40, 28),
+      new THREE.SphereGeometry(0.85, 64, 48),
       new THREE.MeshStandardMaterial({
         color: '#f2c166',
         roughness: 0.18,
@@ -222,7 +222,7 @@ export class SceneManager {
 
     // 3. Smooth Ceramic TorusKnot (great for AO crevices & specular highlights)
     const torusKnot = new THREE.Mesh(
-      new THREE.TorusKnotGeometry(0.52, 0.17, 96, 20),
+      new THREE.TorusKnotGeometry(0.52, 0.17, 144, 32),
       new THREE.MeshStandardMaterial({
         color: '#e5e7eb',
         roughness: 0.35,
@@ -237,7 +237,7 @@ export class SceneManager {
 
     // 4. Short Matte Cylinder pedestal + small chrome sphere on top
     const cylinder = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.65, 0.65, 1.0, 36),
+      new THREE.CylinderGeometry(0.65, 0.65, 1.0, 48),
       new THREE.MeshStandardMaterial({
         color: '#cfd6e3',
         roughness: 0.72,
