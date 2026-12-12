@@ -31,16 +31,21 @@
       <!-- Top Toolbar -->
       <div id="toolbar" class="hud-panel">
         <div class="tool-group">
-          <button id="btn-translate" class="tool-btn active" title="移动 (W)">移动 [W]</button>
-          <button id="btn-rotate" class="tool-btn" title="旋转 (E)">旋转 [E]</button>
-          <button id="btn-scale" class="tool-btn" title="缩放 (R)">缩放 [R]</button>
-          <button id="btn-deselect" class="tool-btn" title="取消选中 (Esc)">取消选中</button>
+          <button id="btn-mode-raster" class="tool-btn" title="切换到 WebGL2 光栅化渲染">光栅化</button>
+          <button id="btn-mode-pathtrace" class="tool-btn active-pt" title="切换到 WebGL2 路径追踪">路径追踪</button>
         </div>
         <div class="tool-divider"></div>
         <div class="tool-group">
-          <button id="btn-import-gltf" class="tool-btn primary">导入 glTF / GLB</button>
+          <button id="btn-translate" class="tool-btn active" title="移动 (W)">移动</button>
+          <button id="btn-rotate" class="tool-btn" title="旋转 (E)">旋转</button>
+          <button id="btn-scale" class="tool-btn" title="缩放 (R)">缩放</button>
+          <button id="btn-deselect" class="tool-btn" title="取消选中 (Esc)">取消</button>
+        </div>
+        <div class="tool-divider"></div>
+        <div class="tool-group">
+          <button id="btn-import-gltf" class="tool-btn primary">导入 glTF</button>
           <input id="file-gltf-input" type="file" accept=".gltf,.glb" style="display: none" />
-          <button id="btn-reset-scene" class="tool-btn" title="重置默认场景">重置场景</button>
+          <button id="btn-reset-scene" class="tool-btn" title="重置默认场景">重置</button>
         </div>
       </div>
 

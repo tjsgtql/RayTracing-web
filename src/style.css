@@ -106,19 +106,20 @@ body,
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: 6px;
+  padding: 6px 8px;
+  white-space: nowrap;
 }
 
 .tool-group {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
 }
 
 .tool-divider {
   width: 1px;
-  height: 20px;
+  height: 18px;
   background: rgba(255, 255, 255, 0.14);
 }
 
@@ -129,9 +130,10 @@ body,
   color: #dce3f0;
   font-size: 12px;
   font-weight: 500;
-  padding: 5px 10px;
+  padding: 5px 8px;
   border-radius: 6px;
   cursor: pointer;
+  white-space: nowrap;
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 
@@ -143,6 +145,12 @@ body,
 .tool-btn.active {
   background: rgba(59, 130, 246, 0.28);
   border-color: rgba(96, 165, 250, 0.7);
+  color: #ffffff;
+}
+
+.tool-btn.active-pt {
+  background: rgba(16, 185, 129, 0.28);
+  border-color: rgba(52, 211, 153, 0.75);
   color: #ffffff;
 }
 
