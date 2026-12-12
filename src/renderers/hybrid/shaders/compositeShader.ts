@@ -125,11 +125,12 @@ fn evalDirectAreaLightGGX(
   return (diff + spec) * irradiance * NdotL;
 }
 
-// Joint Bilateral Upsample for Half-Res RT GI / Specular using Full-Res G-Buffer Normal & Depth
+// Joint Bilateral Upsample for Half-Res RT GI / Specular using Full-Res G-Buffer WorldPos, Normal & Material
 fn sampleBilateral(
   sigTex : texture_2d<f32>,
   uv : vec2<f32>,
   fullCoord : vec2<i32>,
+  centerPos : vec3<f32>,
   centerN : vec3<f32>,
   centerD : f32,
   centerMat : f32
@@ -146,6 +147,7 @@ fn sampleBilateral(
   let fullResF = vec2<f32>(fullRes);
   let fullResI = vec2<i32>(fullRes);
 
+  // Align bilateral lookup to the actual half-res sample center (fullCoord mapped back)
   let sigPos = uv * sigResF - vec2<f32>(0.5);
   let base = vec2<i32>(floor(sigPos));
   let f = fract(sigPos);
@@ -176,9 +178,10 @@ fn sampleBilateral(
     let sN = normalize(textureLoad(uGNormalRough, fc, 0).xyz);
     let sMat = textureLoad(uGAlbedoMat, fc, 0).w;
 
-    let wN = pow(max(0.0, dot(centerN, sN)), 64.0);
-    let wZ = exp(-abs(centerD - sPD.w) / (0.08 * max(centerD, 0.25) + 1e-4));
-    let wM = select(0.15, 1.0, abs(sMat - centerMat) < 0.5);
+    let wN = pow(max(0.0, dot(centerN, sN)), 128.0);
+    let planeDist = abs(dot(centerPos - sPD.xyz, centerN));
+    let wZ = exp(-(abs(centerD - sPD.w) + planeDist * 4.0) / (0.06 * max(centerD, 0.25) + 1e-4));
+    let wM = select(0.0, 1.0, abs(sMat - centerMat) < 0.5);
 
     let w = bWeights[i] * wN * wZ * wM;
     sumVal += textureLoad(sigTex, sc, 0).rgb * w;
@@ -188,8 +191,30 @@ fn sampleBilateral(
   if (sumW > 1e-4) {
     return sumVal / sumW;
   }
-  let fallbackCoord = clamp(vec2<i32>(floor(uv * sigResF)), vec2<i32>(0), sigResI - vec2<i32>(1));
-  return textureLoad(sigTex, fallbackCoord, 0).rgb;
+
+  // 3x3 valid-neighbor fallback so edge pixels never grab dark floor/background taps
+  let centerSig = clamp(vec2<i32>(round(sigPos)), vec2<i32>(0), sigResI - vec2<i32>(1));
+  var fbVal = vec3<f32>(0.0);
+  var fbW = 0.0;
+  for (var dy = -1; dy <= 1; dy += 1) {
+    for (var dx = -1; dx <= 1; dx += 1) {
+      let sc = clamp(centerSig + vec2<i32>(dx, dy), vec2<i32>(0), sigResI - vec2<i32>(1));
+      let sUv = (vec2<f32>(sc) + 0.5) / sigResF;
+      let fc = clamp(vec2<i32>(floor(sUv * fullResF)), vec2<i32>(0), fullResI - vec2<i32>(1));
+      let sPD = textureLoad(uGPosDepth, fc, 0);
+      if (sPD.w <= 0.0) { continue; }
+      let sN = normalize(textureLoad(uGNormalRough, fc, 0).xyz);
+      let sMat = textureLoad(uGAlbedoMat, fc, 0).w;
+      if (abs(sMat - centerMat) > 0.5 || dot(centerN, sN) < 0.7) { continue; }
+      let w = pow(max(0.0, dot(centerN, sN)), 16.0);
+      fbVal += textureLoad(sigTex, sc, 0).rgb * w;
+      fbW += w;
+    }
+  }
+  if (fbW > 1e-4) {
+    return fbVal / fbW;
+  }
+  return textureLoad(sigTex, centerSig, 0).rgb;
 }
 
 fn evalSky(dir : vec3<f32>) -> vec3<f32> {
@@ -314,7 +339,7 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
 
   let giIrr = select(
     vec3<f32>(0.0),
-    max(sampleBilateral(uGiTex, in.uv, coord, N, linearDepth, matId), vec3<f32>(0.0)),
+    max(sampleBilateral(uGiTex, in.uv, coord, worldPos, N, linearDepth, matId), vec3<f32>(0.0)),
     uComp.toggles.z != 0u
   );
 
@@ -326,7 +351,7 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
 
   let specIrr = select(
     vec3<f32>(0.0),
-    max(sampleBilateral(uSpecTex, in.uv, coord, N, linearDepth, matId), vec3<f32>(0.0)),
+    max(sampleBilateral(uSpecTex, in.uv, coord, worldPos, N, linearDepth, matId), vec3<f32>(0.0)),
     uComp.toggles.w != 0u
   );
 

@@ -385,8 +385,8 @@ export class WebGPUHybridRenderer {
         { binding: 8, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
         { binding: 9, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
         { binding: 10, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
-        { binding: 11, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
-        { binding: 12, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+        { binding: 11, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba32float' } },
+        { binding: 12, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba32float' } },
       ],
     });
     this.svgfSpatialBGL = dev.createBindGroupLayout({
@@ -524,12 +524,14 @@ export class WebGPUHybridRenderer {
   private createSVGFChannel(w: number, h: number): SVGFChannelResources {
     const usage =
       GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
-    const mk = () =>
+    const mk32 = () =>
+      this.device.createTexture({ size: [w, h], format: 'rgba32float', usage });
+    const mk16 = () =>
       this.device.createTexture({ size: [w, h], format: 'rgba16float', usage });
 
-    const temporalColorVar: [GPUTexture, GPUTexture] = [mk(), mk()];
-    const temporalMoments: [GPUTexture, GPUTexture] = [mk(), mk()];
-    const atrousPingPong: [GPUTexture, GPUTexture] = [mk(), mk()];
+    const temporalColorVar: [GPUTexture, GPUTexture] = [mk32(), mk32()];
+    const temporalMoments: [GPUTexture, GPUTexture] = [mk32(), mk32()];
+    const atrousPingPong: [GPUTexture, GPUTexture] = [mk16(), mk16()];
 
     const uUsage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
     const temporalUniformBuf = this.device.createBuffer({ size: 128, usage: uUsage });
@@ -755,7 +757,7 @@ export class WebGPUHybridRenderer {
 
     // params0 (vec4): temporalAlphaMin, maxHistory, phiColor, phiNormal
     f32[24] = this.config.temporalAlphaMin;
-    f32[25] = 128.0;
+    f32[25] = 512.0;
     f32[26] = phiColorOverride ?? this.config.phiColor;
     f32[27] = this.config.phiNormal;
 

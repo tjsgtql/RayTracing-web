@@ -42,8 +42,8 @@ ${svgfCommonWGSL}
 @group(0) @binding(8) var uPrevEmissiveMat        : texture_2d<f32>;
 @group(0) @binding(9) var uPrevColorVar           : texture_2d<f32>;
 @group(0) @binding(10) var uPrevMomentsHist       : texture_2d<f32>;
-@group(0) @binding(11) var uOutColorVar           : texture_storage_2d<rgba16float, write>;
-@group(0) @binding(12) var uOutMomentsHist        : texture_storage_2d<rgba16float, write>;
+@group(0) @binding(11) var uOutColorVar           : texture_storage_2d<rgba32float, write>;
+@group(0) @binding(12) var uOutMomentsHist        : texture_storage_2d<rgba32float, write>;
 
 struct TapResult {
   valid   : bool,
@@ -132,79 +132,96 @@ fn svgfTemporal(@builtin(global_invocation_id) gid : vec3<u32>) {
   let currNormal = normalize(textureLoad(uCurrNormalRough, fullP, 0).xyz);
   let currMatId = textureLoad(uCurrEmissiveMat, fullP, 0).w;
 
-  // Project current 3D world position into previous frame's WebGPU texture UV (Y flipped!)
-  let prevClip = uSvgf.prevViewProj * vec4<f32>(currWorldPos, 1.0);
-  let inFront = prevClip.w > 0.0;
-  let prevNdc = prevClip.xy / max(prevClip.w, 1e-6);
-  let prevUv = vec2<f32>(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+  let camMoving = uSvgf.flags.y != 0u;
+  let lightMoving = uSvgf.flags.z != 0u;
 
   var histColor = vec3<f32>(0.0);
   var histMoments = vec2<f32>(0.0);
   var histLen = 0.0;
   var valid = false;
 
-  if (inFront && prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
-    let prevPix = prevUv * vec2<f32>(sigRes) - vec2<f32>(0.5);
-    let baseTap = vec2<i32>(floor(prevPix));
-    let f = fract(prevPix);
-
-    let weights = array<f32, 4>(
-      (1.0 - f.x) * (1.0 - f.y),
-      f.x * (1.0 - f.y),
-      (1.0 - f.x) * f.y,
-      f.x * f.y
-    );
-    let offsets = array<vec2<i32>, 4>(
-      vec2<i32>(0, 0),
-      vec2<i32>(1, 0),
-      vec2<i32>(0, 1),
-      vec2<i32>(1, 1)
-    );
-
-    var sumW = 0.0;
-    for (var i = 0; i < 4; i += 1) {
-      let tr = validatePrevTap(baseTap + offsets[i], currWorldPos, currNormal, currDepth, currMatId);
-      if (tr.valid) {
-        histColor += tr.color * weights[i];
-        histMoments += tr.moments * weights[i];
-        histLen += tr.histLen * weights[i];
-        sumW += weights[i];
-      }
-    }
-
-    if (sumW > 0.01) {
-      histColor /= sumW;
-      histMoments /= sumW;
-      histLen /= sumW;
+  // When the camera is stationary, sample the exact same pixel directly!
+  // This guarantees ZERO subpixel bilinear advection/drift ("upward drifting smoke") at rest.
+  if (!camMoving) {
+    let tr = validatePrevTap(p, currWorldPos, currNormal, currDepth, currMatId);
+    if (tr.valid) {
+      histColor = tr.color;
+      histMoments = tr.moments;
+      histLen = tr.histLen;
       valid = true;
-    } else {
-      // 3x3 fallback tap search
-      let centerTap = vec2<i32>(round(prevPix));
-      var fbW = 0.0;
-      for (var dy = -1; dy <= 1; dy += 1) {
-        for (var dx = -1; dx <= 1; dx += 1) {
-          let tr = validatePrevTap(centerTap + vec2<i32>(dx, dy), currWorldPos, currNormal, currDepth, currMatId);
-          if (tr.valid) {
-            histColor += tr.color;
-            histMoments += tr.moments;
-            histLen += tr.histLen;
-            fbW += 1.0;
-          }
+    }
+  } else {
+    // Project current 3D world position into previous frame's WebGPU texture UV (Y flipped!)
+    let prevClip = uSvgf.prevViewProj * vec4<f32>(currWorldPos, 1.0);
+    let inFront = prevClip.w > 0.0;
+    let prevNdc = prevClip.xy / max(prevClip.w, 1e-6);
+    let prevUv = vec2<f32>(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+
+    if (inFront && prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
+      // Compensate for fixed half-res -> full-res texel center offset so moving half-res GI never drifts upward
+      let fullUvOfCenter = (vec2<f32>(fullP) + vec2<f32>(0.5)) / vec2<f32>(uSvgf.resInfo.xy);
+      let sigUvOfCenter = (vec2<f32>(p) + vec2<f32>(0.5)) / vec2<f32>(sigRes);
+      let subpixelOffset = (fullUvOfCenter - sigUvOfCenter) * vec2<f32>(sigRes);
+
+      let prevPix = prevUv * vec2<f32>(sigRes) - vec2<f32>(0.5) - subpixelOffset;
+      let baseTap = vec2<i32>(floor(prevPix));
+      let f = fract(prevPix);
+
+      let weights = array<f32, 4>(
+        (1.0 - f.x) * (1.0 - f.y),
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * f.y,
+        f.x * f.y
+      );
+      let offsets = array<vec2<i32>, 4>(
+        vec2<i32>(0, 0),
+        vec2<i32>(1, 0),
+        vec2<i32>(0, 1),
+        vec2<i32>(1, 1)
+      );
+
+      var sumW = 0.0;
+      for (var i = 0; i < 4; i += 1) {
+        let tr = validatePrevTap(baseTap + offsets[i], currWorldPos, currNormal, currDepth, currMatId);
+        if (tr.valid) {
+          histColor += tr.color * weights[i];
+          histMoments += tr.moments * weights[i];
+          histLen += tr.histLen * weights[i];
+          sumW += weights[i];
         }
       }
-      if (fbW > 0.0) {
-        histColor /= fbW;
-        histMoments /= fbW;
-        histLen /= fbW;
+
+      if (sumW > 0.01) {
+        histColor /= sumW;
+        histMoments /= sumW;
+        histLen /= sumW;
         valid = true;
+      } else {
+        // 3x3 fallback tap search
+        let centerTap = vec2<i32>(round(prevPix));
+        var fbW = 0.0;
+        for (var dy = -1; dy <= 1; dy += 1) {
+          for (var dx = -1; dx <= 1; dx += 1) {
+            let tr = validatePrevTap(centerTap + vec2<i32>(dx, dy), currWorldPos, currNormal, currDepth, currMatId);
+            if (tr.valid) {
+              histColor += tr.color;
+              histMoments += tr.moments;
+              histLen += tr.histLen;
+              fbW += 1.0;
+            }
+          }
+        }
+        if (fbW > 0.0) {
+          histColor /= fbW;
+          histMoments /= fbW;
+          histLen /= fbW;
+          valid = true;
+        }
       }
     }
   }
 
   if (valid) {
-    let camMoving = uSvgf.flags.y != 0u;
-    let lightMoving = uSvgf.flags.z != 0u;
-
     var maxHist = uSvgf.params0.y;
     var minAlpha = 0.0;
 
@@ -416,9 +433,10 @@ fn svgfAtrous(@builtin(global_invocation_id) gid : vec3<u32>) {
       let qCV = textureLoad(uInColorVar, q, 0);
 
       let wN = pow(max(0.0, dot(centerN, qN)), phiNormal);
-      let wZ = exp(-abs(centerD - qPD.w) / depthScale);
+      let planeDist = abs(dot(centerPD.xyz - qPD.xyz, centerN));
+      let wZ = exp(-(abs(centerD - qPD.w) + planeDist * 3.0) / depthScale);
       let wL = exp(-abs(centerLum - sigLuminance(qCV.rgb, mode)) / sigmaL);
-      let wMat = select(0.25, 1.0, abs(qMat - centerMat) < 0.5);
+      let wMat = select(0.0, 1.0, abs(qMat - centerMat) < 0.5);
 
       let kW = kernel[dx + 1] * kernel[dy + 1];
       let w = kW * wN * wZ * wL * wMat;
