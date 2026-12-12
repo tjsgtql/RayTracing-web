@@ -2,7 +2,7 @@ import './style.css';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
-import GUI from 'lil-gui';
+import GUI, { Controller } from 'lil-gui';
 import { SceneManager } from './scene/SceneManager';
 import { ModelLoader } from './scene/GltfLoader';
 import { PerfHud } from './ui/PerfHud';
@@ -16,6 +16,11 @@ import {
 } from './renderers/hybrid/WebGPUHybridRenderer';
 
 type ActivePipeline = 'raster' | 'pathtrace' | 'hybrid';
+
+function setVisible(target: GUI | Controller, visible: boolean): void {
+  if (visible) target.show();
+  else target.hide();
+}
 
 class App {
   private webglCanvas: HTMLCanvasElement;
@@ -44,13 +49,37 @@ class App {
   private selectedObject: THREE.Object3D | null = null;
   private selectionInfoEl: HTMLElement;
 
-  private lightControllers: Array<{ updateDisplay(): void }> = [];
-  private ptControllers: Array<{ updateDisplay(): void }> = [];
-  private hybridControllers: Array<{ updateDisplay(): void }> = [];
+  // Shared SVGF denoiser configuration synchronized across WebGL2 PathTrace & WebGPU Hybrid
+  private sharedSvgf = {
+    enableSVGF: true,
+    atrousIterations: 4,
+    phiColor: 3.5,
+    phiNormal: 128.0,
+    phiDepth: 0.06,
+    temporalAlphaMin: 0.06,
+    adaptiveConverge: true,
+  };
+
+  private lightControllers: Controller[] = [];
+  private ptControllers: Controller[] = [];
+  private hybridControllers: Controller[] = [];
+  private svgfControllers: Controller[] = [];
 
   private ptFolder!: GUI;
-  private svgfFolder!: GUI;
   private hybridFolder!: GUI;
+  private svgfFolder!: GUI;
+
+  // Context-dependent controllers toggled by mode or parent checkboxes
+  private ptMoveScaleCtrl!: Controller;
+  private hybridGiScaleCtrl!: Controller;
+  private hybridGiBouncesCtrl!: Controller;
+  private hybridGiIntensityCtrl!: Controller;
+  private hybridAoRadiusCtrl!: Controller;
+  private hybridAoStrengthCtrl!: Controller;
+  private svgfDetailCtrls: Controller[] = [];
+  private svgfPtOnlyCtrls: Controller[] = [];
+  private svgfSplitPosCtrl!: Controller;
+  private rebuildBvhCtrl!: Controller;
 
   private btnModeRaster!: HTMLElement;
   private btnModePT!: HTMLElement;
@@ -61,7 +90,6 @@ class App {
     this.webgpuCanvas = document.getElementById('viewport-webgpu') as HTMLCanvasElement;
     this.selectionInfoEl = document.getElementById('selection-info')!;
 
-    // alpha: true allows the WebGL2 canvas to act as a transparent gizmo overlay over the WebGPU canvas
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.webglCanvas,
       antialias: true,
@@ -90,14 +118,14 @@ class App {
     this.hybridRenderer = new WebGPUHybridRenderer(this.webgpuCanvas);
     this.perfHud = new PerfHud();
 
-    // Camera orbit controls (always attached to top interactive canvas)
+    this.syncSharedSvgfToRenderers(false);
+
     this.orbitControls = new OrbitControls(this.camera, this.webglCanvas);
     this.orbitControls.target.set(0, 1.8, -0.5);
     this.orbitControls.enableDamping = true;
     this.orbitControls.dampingFactor = 0.08;
     this.orbitControls.update();
 
-    // Dedicated overlay scene for TransformControls gizmos (works identically over Raster, PT, and WebGPU Hybrid)
     this.gizmoScene = new THREE.Scene();
     this.transformControls = new TransformControls(this.camera, this.webglCanvas);
     this.transformControls.setMode('translate');
@@ -145,12 +173,74 @@ class App {
     this.setupInteraction();
     this.setupDragAndDrop();
 
-    // Build WebGL2 BVH immediately as fallback, then asynchronously initialize WebGPU Hybrid pipeline
+    this.updateGuiVisibility();
     this.ensureActiveBVHUpToDate();
     this.initWebGPUAndActivate();
 
     window.addEventListener('resize', this.onResize);
     this.animate();
+  }
+
+  private syncSharedSvgfToRenderers(resetHistory: boolean): void {
+    const s = this.sharedSvgf;
+    const pt = this.pathTraceRenderer.config;
+    const hy = this.hybridRenderer.config;
+
+    pt.enableSVGF = s.enableSVGF;
+    pt.atrousIterations = s.atrousIterations;
+    pt.phiColor = s.phiColor;
+    pt.phiNormal = s.phiNormal;
+    pt.phiDepth = s.phiDepth;
+    pt.temporalAlphaMin = s.temporalAlphaMin;
+    pt.adaptiveConverge = s.adaptiveConverge;
+
+    hy.enableSVGF = s.enableSVGF;
+    hy.atrousIterations = s.atrousIterations;
+    hy.phiColor = s.phiColor;
+    hy.phiNormal = s.phiNormal;
+    hy.phiDepth = s.phiDepth;
+    hy.temporalAlphaMin = s.temporalAlphaMin;
+    hy.adaptiveConverge = s.adaptiveConverge;
+
+    if (resetHistory) {
+      this.pathTraceRenderer.resetAccumulation(false);
+      this.hybridRenderer.resetHistory(false);
+    } else {
+      this.pathTraceRenderer.invalidateFilter();
+    }
+  }
+
+  private updateGuiVisibility(): void {
+    const isHybrid = this.activePipeline === 'hybrid';
+    const isPT = this.activePipeline === 'pathtrace';
+    const isRayTraced = isHybrid || isPT;
+
+    // 1. Top-level pipeline folders: completely hide irrelevant pipelines
+    setVisible(this.hybridFolder, isHybrid);
+    setVisible(this.ptFolder, isPT);
+    setVisible(this.svgfFolder, isRayTraced);
+    setVisible(this.rebuildBvhCtrl, isRayTraced);
+
+    // 2. Shared SVGF denoiser child controls
+    const svgfOn = this.sharedSvgf.enableSVGF;
+    this.svgfDetailCtrls.forEach((c) => setVisible(c, svgfOn));
+    this.svgfPtOnlyCtrls.forEach((c) => setVisible(c, isPT && svgfOn));
+    setVisible(
+      this.svgfSplitPosCtrl,
+      isPT && svgfOn && this.pathTraceRenderer.config.splitCompare
+    );
+
+    // 3. PathTrace-specific conditional controls (interactiveScale only applies when SVGF is off)
+    setVisible(this.ptMoveScaleCtrl, isPT && !svgfOn);
+
+    // 4. Hybrid-specific conditional controls (hide GI/AO sub-sliders when toggled off)
+    const hCfg = this.hybridRenderer.config;
+    const giOrSpecOn = hCfg.enableGI || hCfg.enableSpecular;
+    setVisible(this.hybridGiScaleCtrl, isHybrid && giOrSpecOn);
+    setVisible(this.hybridGiBouncesCtrl, isHybrid && hCfg.enableGI);
+    setVisible(this.hybridGiIntensityCtrl, isHybrid && hCfg.enableGI);
+    setVisible(this.hybridAoRadiusCtrl, isHybrid && hCfg.enableAO);
+    setVisible(this.hybridAoStrengthCtrl, isHybrid && hCfg.enableAO);
   }
 
   private async initWebGPUAndActivate(): Promise<void> {
@@ -200,31 +290,25 @@ class App {
 
     this.webgpuCanvas.style.display = pipeline === 'hybrid' ? 'block' : 'none';
 
-    // Organize GUI folders cleanly according to active rendering pipeline
     if (pipeline === 'hybrid') {
       this.hybridFolder.open();
-      this.ptFolder.close();
-      this.svgfFolder.close();
+      this.svgfFolder.open();
       this.ensureActiveBVHUpToDate();
       this.hybridRenderer.resetHistory(false);
     } else if (pipeline === 'pathtrace') {
-      this.hybridFolder.close();
       this.ptFolder.open();
       this.svgfFolder.open();
       this.ensureActiveBVHUpToDate();
       this.pathTraceRenderer.resetAccumulation(false);
-    } else {
-      this.hybridFolder.close();
-      this.ptFolder.close();
-      this.svgfFolder.close();
     }
 
+    this.updateGuiVisibility();
     this.updateSelectionLabel();
   }
 
   private setupGui(): void {
     // =========================================================================
-    // 1. WebGPU Hybrid Ray Tracing Controls
+    // 1. WebGPU Hybrid Ray Tracing Controls (shown only in Hybrid mode)
     // =========================================================================
     this.hybridFolder = this.gui.addFolder('混合光追 (WebGPU Hybrid)');
     const hCfg = this.hybridRenderer.config;
@@ -240,93 +324,117 @@ class App {
 
     const hybridPreset = { preset: '4070s_balanced' };
 
+    const cHView = this.hybridFolder
+      .add(hCfg, 'viewMode', hybridViews)
+      .name('渲染视图')
+      .onChange(() => this.hybridRenderer.resetHistory(false));
+
+    const cHPreset = this.hybridFolder
+      .add(hybridPreset, 'preset', {
+        'RTX 4070S 极致 (1.0x + 全分 GI)': '4070s_ultra',
+        'RTX 4070S 流畅 (1.0x + 半分 GI)': '4070s_balanced',
+        'RTX 2060 流畅 (0.75x + 半分 GI)': '2060',
+      })
+      .name('显卡预设')
+      .onChange((val: string) => {
+        if (val === '4070s_ultra') {
+          hCfg.renderScale = 1.0;
+          hCfg.giScale = 1.0;
+          hCfg.giBounces = 2;
+          this.sharedSvgf.atrousIterations = 4;
+        } else if (val === '4070s_balanced') {
+          hCfg.renderScale = 1.0;
+          hCfg.giScale = 0.5;
+          hCfg.giBounces = 2;
+          this.sharedSvgf.atrousIterations = 4;
+        } else {
+          hCfg.renderScale = 0.75;
+          hCfg.giScale = 0.5;
+          hCfg.giBounces = 1;
+          this.sharedSvgf.atrousIterations = 3;
+        }
+        this.syncSharedSvgfToRenderers(true);
+        this.hybridControllers.forEach((c) => c.updateDisplay());
+        this.svgfControllers.forEach((c) => c.updateDisplay());
+      });
+
+    const cHShadow = this.hybridFolder
+      .add(hCfg, 'enableShadow')
+      .name('开启 RT 软阴影')
+      .onChange(() => this.hybridRenderer.resetHistory(false));
+
+    const cHAo = this.hybridFolder
+      .add(hCfg, 'enableAO')
+      .name('开启 RT AO')
+      .onChange(() => {
+        this.updateGuiVisibility();
+        this.hybridRenderer.resetHistory(false);
+      });
+
+    const cHGi = this.hybridFolder
+      .add(hCfg, 'enableGI')
+      .name('开启 RT GI 全局光照')
+      .onChange(() => {
+        this.updateGuiVisibility();
+        this.hybridRenderer.resetHistory(false);
+      });
+
+    const cHSpec = this.hybridFolder
+      .add(hCfg, 'enableSpecular')
+      .name('开启 RT 镜面反射')
+      .onChange(() => {
+        this.updateGuiVisibility();
+        this.hybridRenderer.resetHistory(false);
+      });
+
+    const cHScale = this.hybridFolder
+      .add(hCfg, 'renderScale', 0.5, 1.0, 0.05)
+      .name('主渲染分辨率比例');
+
+    this.hybridGiScaleCtrl = this.hybridFolder
+      .add(hCfg, 'giScale', { '半分辨率 0.5x (双边上采样)': 0.5, '全分辨率 1.0x': 1.0 })
+      .name('GI/反射 光追分辨率');
+
+    this.hybridGiBouncesCtrl = this.hybridFolder
+      .add(hCfg, 'giBounces', 1, 3, 1)
+      .name('GI 弹射次数')
+      .onChange(() => this.hybridRenderer.resetHistory(true));
+
+    this.hybridGiIntensityCtrl = this.hybridFolder
+      .add(hCfg, 'giIntensity', 0.0, 2.5, 0.05)
+      .name('GI 间接光强度');
+
+    this.hybridAoRadiusCtrl = this.hybridFolder
+      .add(hCfg, 'aoRadius', 0.2, 4.0, 0.05)
+      .name('RT AO 半径')
+      .onChange(() => this.hybridRenderer.resetHistory(true));
+
+    this.hybridAoStrengthCtrl = this.hybridFolder
+      .add(hCfg, 'aoStrength', 0.0, 1.0, 0.05)
+      .name('RT AO 强度');
+
+    const cHExp = this.hybridFolder
+      .add(hCfg, 'exposure', 0.2, 3.0, 0.05)
+      .name('曝光 (Exposure)');
+
     this.hybridControllers.push(
-      this.hybridFolder
-        .add(hCfg, 'viewMode', hybridViews)
-        .name('渲染视图')
-        .onChange(() => this.hybridRenderer.resetHistory(false)),
-      this.hybridFolder
-        .add(hybridPreset, 'preset', {
-          'RTX 4070S 极致 (1.0x + 全分 GI)': '4070s_ultra',
-          'RTX 4070S 流畅 (1.0x + 半分 GI)': '4070s_balanced',
-          'RTX 2060 流畅 (0.75x + 半分 GI)': '2060',
-        })
-        .name('显卡预设')
-        .onChange((val: string) => {
-          if (val === '4070s_ultra') {
-            hCfg.renderScale = 1.0;
-            hCfg.giScale = 1.0;
-            hCfg.giBounces = 2;
-            hCfg.atrousIterations = 4;
-          } else if (val === '4070s_balanced') {
-            hCfg.renderScale = 1.0;
-            hCfg.giScale = 0.5;
-            hCfg.giBounces = 2;
-            hCfg.atrousIterations = 4;
-          } else {
-            hCfg.renderScale = 0.75;
-            hCfg.giScale = 0.5;
-            hCfg.giBounces = 1;
-            hCfg.atrousIterations = 3;
-          }
-          this.hybridControllers.forEach((c) => c.updateDisplay());
-          this.hybridRenderer.resetHistory(false);
-        }),
-      // True pipeline-level feature toggles
-      this.hybridFolder
-        .add(hCfg, 'enableShadow')
-        .name('开启 RT 软阴影')
-        .onChange(() => this.hybridRenderer.resetHistory(false)),
-      this.hybridFolder
-        .add(hCfg, 'enableAO')
-        .name('开启 RT AO')
-        .onChange(() => this.hybridRenderer.resetHistory(false)),
-      this.hybridFolder
-        .add(hCfg, 'enableGI')
-        .name('开启 RT GI 全局光照')
-        .onChange(() => this.hybridRenderer.resetHistory(false)),
-      this.hybridFolder
-        .add(hCfg, 'enableSpecular')
-        .name('开启 RT 镜面反射')
-        .onChange(() => this.hybridRenderer.resetHistory(false)),
-      this.hybridFolder
-        .add(hCfg, 'enableSVGF')
-        .name('开启 SVGF 时空降噪')
-        .onChange(() => this.hybridRenderer.resetHistory(false)),
-      this.hybridFolder
-        .add(hCfg, 'renderScale', 0.5, 1.0, 0.05)
-        .name('主渲染分辨率比例'),
-      this.hybridFolder
-        .add(hCfg, 'giScale', { '半分辨率 0.5x (双边上采样)': 0.5, '全分辨率 1.0x': 1.0 })
-        .name('GI/反射 光追分辨率'),
-      this.hybridFolder
-        .add(hCfg, 'giBounces', 1, 3, 1)
-        .name('GI 弹射次数')
-        .onChange(() => this.hybridRenderer.resetHistory(true)),
-      this.hybridFolder
-        .add(hCfg, 'giIntensity', 0.0, 2.5, 0.05)
-        .name('GI 间接光强度'),
-      this.hybridFolder
-        .add(hCfg, 'aoRadius', 0.2, 4.0, 0.05)
-        .name('RT AO 半径')
-        .onChange(() => this.hybridRenderer.resetHistory(true)),
-      this.hybridFolder
-        .add(hCfg, 'aoStrength', 0.0, 1.0, 0.05)
-        .name('RT AO 强度'),
-      this.hybridFolder
-        .add(hCfg, 'atrousIterations', 1, 5, 1)
-        .name('SVGF À-Trous 轮数'),
-      this.hybridFolder
-        .add(hCfg, 'phiColor', 0.5, 12.0, 0.2)
-        .name('SVGF 方差亮度阈值'),
-      this.hybridFolder
-        .add(hCfg, 'exposure', 0.2, 3.0, 0.05)
-        .name('曝光 (Exposure)')
+      cHView,
+      cHPreset,
+      cHShadow,
+      cHAo,
+      cHGi,
+      cHSpec,
+      cHScale,
+      this.hybridGiScaleCtrl,
+      this.hybridGiBouncesCtrl,
+      this.hybridGiIntensityCtrl,
+      this.hybridAoRadiusCtrl,
+      this.hybridAoStrengthCtrl,
+      cHExp
     );
-    this.hybridFolder.close();
 
     // =========================================================================
-    // 2. WebGL2 Path Tracing Controls
+    // 2. WebGL2 Path Tracing Controls (shown only in PathTrace mode)
     // =========================================================================
     this.ptFolder = this.gui.addFolder('路径追踪 (WebGL2 Path Trace)');
     const ptCfg = this.pathTraceRenderer.config;
@@ -345,107 +453,172 @@ class App {
       this.pathTraceRenderer.resetAccumulation(interactive);
     };
 
-    this.ptControllers.push(
-      this.ptFolder
-        .add(ptCfg, 'renderMode', viewModes)
-        .name('渲染视图')
-        .onChange(() => onPtParamChange(false)),
-      this.ptFolder
-        .add(presetState, 'preset', {
-          'RTX 4070S 高画质 (1.0x)': '4070s',
-          '平衡档位 (0.75x)': 'balanced',
-          'RTX 2060 流畅 (0.5x)': '2060',
-        })
-        .name('显卡预设')
-        .onChange((val: string) => {
-          if (val === '4070s') {
-            ptCfg.renderScale = 1.0;
-            ptCfg.interactiveScale = 0.5;
-            ptCfg.samplesPerFrame = 1;
-            ptCfg.maxBounces = 4;
-          } else if (val === 'balanced') {
-            ptCfg.renderScale = 0.75;
-            ptCfg.interactiveScale = 0.45;
-            ptCfg.samplesPerFrame = 1;
-            ptCfg.maxBounces = 3;
-          } else {
-            ptCfg.renderScale = 0.5;
-            ptCfg.interactiveScale = 0.35;
-            ptCfg.samplesPerFrame = 1;
-            ptCfg.maxBounces = 3;
-          }
-          this.ptControllers.forEach((c) => c.updateDisplay());
-          onPtParamChange(false);
-        }),
-      this.ptFolder
-        .add(ptCfg, 'renderScale', 0.25, 1.0, 0.05)
-        .name('静止分辨率比例')
-        .onChange(() => onPtParamChange(false)),
-      this.ptFolder
-        .add(ptCfg, 'interactiveScale', 0.25, 1.0, 0.05)
-        .name('移动降采样比例')
-        .onChange(() => onPtParamChange(false)),
-      this.ptFolder
-        .add(ptCfg, 'maxBounces', 1, 8, 1)
-        .name('最大弹射 (Bounces)')
-        .onChange(() => onPtParamChange(false)),
-      this.ptFolder
-        .add(ptCfg, 'samplesPerFrame', 1, 4, 1)
-        .name('每帧采样 (SPP/帧)')
-        .onChange(() => onPtParamChange(false)),
-      this.ptFolder.add(ptCfg, 'maxSamples', 32, 2048, 32).name('最大累积采样'),
-      this.ptFolder
-        .add(ptCfg, 'aoRadius', 0.2, 4.0, 0.05)
-        .name('RT AO 采样半径')
-        .onChange(() => onPtParamChange(true)),
-      this.ptFolder
-        .add(ptCfg, 'aoBlend', 0.0, 1.0, 0.05)
-        .name('AO 叠加增强')
-        .onChange(() => onPtParamChange(true)),
-      this.ptFolder
-        .add(ptCfg, 'envIntensity', 0.0, 2.0, 0.05)
-        .name('环境天光强度')
-        .onChange(() => onPtParamChange(true)),
-      this.ptFolder.add(ptCfg, 'exposure', 0.2, 3.0, 0.05).name('曝光 (Exposure)')
-    );
-    this.ptFolder.open();
+    const cPtView = this.ptFolder
+      .add(ptCfg, 'renderMode', viewModes)
+      .name('渲染视图')
+      .onChange(() => onPtParamChange(false));
 
-    // --- SVGF Real-Time Denoiser Controls (for WebGL2 Path Trace) ---
-    this.svgfFolder = this.gui.addFolder('SVGF 实时降噪 (Path Trace)');
+    const cPtPreset = this.ptFolder
+      .add(presetState, 'preset', {
+        'RTX 4070S 高画质 (1.0x)': '4070s',
+        '平衡档位 (0.75x)': 'balanced',
+        'RTX 2060 流畅 (0.5x)': '2060',
+      })
+      .name('显卡预设')
+      .onChange((val: string) => {
+        if (val === '4070s') {
+          ptCfg.renderScale = 1.0;
+          ptCfg.interactiveScale = 0.5;
+          ptCfg.samplesPerFrame = 1;
+          ptCfg.maxBounces = 4;
+        } else if (val === 'balanced') {
+          ptCfg.renderScale = 0.75;
+          ptCfg.interactiveScale = 0.45;
+          ptCfg.samplesPerFrame = 1;
+          ptCfg.maxBounces = 3;
+        } else {
+          ptCfg.renderScale = 0.5;
+          ptCfg.interactiveScale = 0.35;
+          ptCfg.samplesPerFrame = 1;
+          ptCfg.maxBounces = 3;
+        }
+        this.ptControllers.forEach((c) => c.updateDisplay());
+        onPtParamChange(false);
+      });
+
+    const cPtScale = this.ptFolder
+      .add(ptCfg, 'renderScale', 0.25, 1.0, 0.05)
+      .name('渲染分辨率比例')
+      .onChange(() => onPtParamChange(false));
+
+    this.ptMoveScaleCtrl = this.ptFolder
+      .add(ptCfg, 'interactiveScale', 0.25, 1.0, 0.05)
+      .name('移动降采样比例')
+      .onChange(() => onPtParamChange(false));
+
+    const cPtBounces = this.ptFolder
+      .add(ptCfg, 'maxBounces', 1, 8, 1)
+      .name('最大弹射 (Bounces)')
+      .onChange(() => onPtParamChange(false));
+
+    const cPtSpp = this.ptFolder
+      .add(ptCfg, 'samplesPerFrame', 1, 4, 1)
+      .name('每帧采样 (SPP/帧)')
+      .onChange(() => onPtParamChange(false));
+
+    const cPtMaxSpp = this.ptFolder
+      .add(ptCfg, 'maxSamples', 32, 2048, 32)
+      .name('最大累积采样');
+
+    const cPtAoRad = this.ptFolder
+      .add(ptCfg, 'aoRadius', 0.2, 4.0, 0.05)
+      .name('RT AO 采样半径')
+      .onChange(() => onPtParamChange(true));
+
+    const cPtAoBlend = this.ptFolder
+      .add(ptCfg, 'aoBlend', 0.0, 1.0, 0.05)
+      .name('AO 叠加增强')
+      .onChange(() => onPtParamChange(true));
+
+    const cPtEnv = this.ptFolder
+      .add(ptCfg, 'envIntensity', 0.0, 2.0, 0.05)
+      .name('环境天光强度')
+      .onChange(() => onPtParamChange(true));
+
+    const cPtExp = this.ptFolder
+      .add(ptCfg, 'exposure', 0.2, 3.0, 0.05)
+      .name('曝光 (Exposure)');
+
     this.ptControllers.push(
-      this.svgfFolder
-        .add(ptCfg, 'enableSVGF')
-        .name('开启 SVGF 降噪')
-        .onChange(() => this.pathTraceRenderer.resetAccumulation(false)),
-      this.svgfFolder.add(ptCfg, 'splitCompare').name('分屏对比 (左降噪/右原始)'),
-      this.svgfFolder.add(ptCfg, 'splitPos', 0.05, 0.95, 0.01).name('分屏线位置'),
-      this.svgfFolder
-        .add(ptCfg, 'atrousIterations', 1, 5, 1)
-        .name('À-Trous 迭代轮数')
-        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
-      this.svgfFolder
-        .add(ptCfg, 'phiColor', 0.5, 12.0, 0.1)
-        .name('方差亮度阈值 (φ_l)')
-        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
-      this.svgfFolder
-        .add(ptCfg, 'phiNormal', 16, 256, 4)
-        .name('法线边缘保护 (φ_n)')
-        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
-      this.svgfFolder
-        .add(ptCfg, 'phiDepth', 0.01, 0.25, 0.005)
-        .name('深度边缘保护 (φ_z)')
-        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
-      this.svgfFolder.add(ptCfg, 'temporalAlphaMin', 0.02, 0.25, 0.01).name('移动历史权重下限'),
-      this.svgfFolder
-        .add(ptCfg, 'adaptiveConverge')
-        .name('静止自适应锐化收敛')
-        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
-      this.svgfFolder.add(ptCfg, 'showVariance').name('显示方差引导图 (Debug)')
+      cPtView,
+      cPtPreset,
+      cPtScale,
+      this.ptMoveScaleCtrl,
+      cPtBounces,
+      cPtSpp,
+      cPtMaxSpp,
+      cPtAoRad,
+      cPtAoBlend,
+      cPtEnv,
+      cPtExp
     );
-    this.svgfFolder.open();
 
     // =========================================================================
-    // 3. Shared Main Light Controls
+    // 3. Unified SVGF Real-Time Denoiser Panel (shared by Hybrid & PathTrace, hidden in Raster)
+    // =========================================================================
+    this.svgfFolder = this.gui.addFolder('SVGF 实时降噪 (Denoiser)');
+    const s = this.sharedSvgf;
+
+    const cEnableSvgf = this.svgfFolder
+      .add(s, 'enableSVGF')
+      .name('开启 SVGF 降噪')
+      .onChange(() => {
+        this.syncSharedSvgfToRenderers(true);
+        this.updateGuiVisibility();
+      });
+
+    const cAtrous = this.svgfFolder
+      .add(s, 'atrousIterations', 1, 5, 1)
+      .name('À-Trous 迭代轮数')
+      .onChange(() => this.syncSharedSvgfToRenderers(false));
+
+    const cPhiColor = this.svgfFolder
+      .add(s, 'phiColor', 0.5, 12.0, 0.1)
+      .name('方差亮度阈值 (φ_l)')
+      .onChange(() => this.syncSharedSvgfToRenderers(false));
+
+    const cPhiNorm = this.svgfFolder
+      .add(s, 'phiNormal', 16, 256, 4)
+      .name('法线边缘保护 (φ_n)')
+      .onChange(() => this.syncSharedSvgfToRenderers(false));
+
+    const cPhiDepth = this.svgfFolder
+      .add(s, 'phiDepth', 0.01, 0.25, 0.005)
+      .name('深度边缘保护 (φ_z)')
+      .onChange(() => this.syncSharedSvgfToRenderers(false));
+
+    const cTempAlpha = this.svgfFolder
+      .add(s, 'temporalAlphaMin', 0.02, 0.25, 0.01)
+      .name('移动历史权重下限')
+      .onChange(() => this.syncSharedSvgfToRenderers(false));
+
+    const cAdaptive = this.svgfFolder
+      .add(s, 'adaptiveConverge')
+      .name('静止自适应锐化收敛')
+      .onChange(() => this.syncSharedSvgfToRenderers(false));
+
+    // PathTrace-only debug controls inside the unified SVGF panel (auto-hidden in Hybrid mode)
+    const cSplitCompare = this.svgfFolder
+      .add(ptCfg, 'splitCompare')
+      .name('分屏对比 (左降噪/右原始)')
+      .onChange(() => this.updateGuiVisibility());
+
+    this.svgfSplitPosCtrl = this.svgfFolder
+      .add(ptCfg, 'splitPos', 0.05, 0.95, 0.01)
+      .name('分屏线位置');
+
+    const cShowVar = this.svgfFolder
+      .add(ptCfg, 'showVariance')
+      .name('显示方差引导图 (Debug)');
+
+    this.svgfDetailCtrls.push(
+      cAtrous,
+      cPhiColor,
+      cPhiNorm,
+      cPhiDepth,
+      cTempAlpha,
+      cAdaptive
+    );
+    this.svgfPtOnlyCtrls.push(cSplitCompare, cShowVar);
+    this.svgfControllers.push(
+      cEnableSvgf,
+      ...this.svgfDetailCtrls,
+      ...this.svgfPtOnlyCtrls,
+      this.svgfSplitPosCtrl
+    );
+
+    // =========================================================================
+    // 4. Shared Main Light Controls (always visible across all 3 modes)
     // =========================================================================
     const lightFolder = this.gui.addFolder('主光源 (Main Light)');
     const cfg = this.sceneManager.lightConfig;
@@ -467,7 +640,7 @@ class App {
     lightFolder.open();
 
     // =========================================================================
-    // 4. Quick Actions
+    // 5. Quick Actions
     // =========================================================================
     const actionsFolder = this.gui.addFolder('快捷操作');
     const actions = {
@@ -482,7 +655,7 @@ class App {
     };
     actionsFolder.add(actions, 'selectLight').name('选中主光源');
     actionsFolder.add(actions, 'deleteSelected').name('删除选中物体 (Del)');
-    actionsFolder.add(actions, 'rebuildBvh').name('手动重建 BVH');
+    this.rebuildBvhCtrl = actionsFolder.add(actions, 'rebuildBvh').name('手动重建 BVH');
     actionsFolder.add(actions, 'resetCamera').name('重置相机视角');
   }
 
@@ -686,7 +859,6 @@ class App {
       this.activePipeline === 'pathtrace' && !this.isDraggingGeometry;
 
     if (useHybrid) {
-      // Render WebGPU Hybrid pipeline to the underlying WebGPU canvas
       this.hybridRenderer.render(
         this.camera,
         this.sceneManager.lightConfig,
@@ -695,7 +867,6 @@ class App {
         this.isDraggingLight
       );
 
-      // Clear overlay WebGL2 canvas to fully transparent and draw gizmo if an object is selected
       this.renderer.setClearColor(0x000000, 0);
       this.renderer.clear();
       if (this.selectedObject) {
@@ -727,7 +898,6 @@ class App {
       return;
     }
 
-    // WebGL2 path (PathTrace or Raster / Geometry Drag Preview)
     this.renderer.setClearColor(0x0d0f14, 1);
     this.renderer.clear();
 
