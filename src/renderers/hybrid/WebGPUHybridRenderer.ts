@@ -685,6 +685,7 @@ export class WebGPUHybridRenderer {
 
     const camPos = camera.position;
     this.lightColorLinear.set(light.color);
+    const isSun = light.type === 'sun';
 
     // cameraPos_frame
     f32[0] = camPos.x;
@@ -692,11 +693,21 @@ export class WebGPUHybridRenderer {
     f32[2] = camPos.z;
     f32[3] = this.frameCounter;
 
-    // lightPos_radius
-    f32[4] = light.x;
-    f32[5] = light.y;
-    f32[6] = light.z;
-    f32[7] = light.radius;
+    // lightPos_radius (for sun: normalized direction TO sun + angular radius in radians)
+    if (isSun) {
+      const azim = THREE.MathUtils.degToRad(light.sunAzimuth);
+      const elev = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(light.sunElevation, 2, 89));
+      const cosE = Math.cos(elev);
+      f32[4] = cosE * Math.sin(azim);
+      f32[5] = Math.sin(elev);
+      f32[6] = cosE * Math.cos(azim);
+      f32[7] = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(light.sunAngularRadius, 0.15, 12));
+    } else {
+      f32[4] = light.x;
+      f32[5] = light.y;
+      f32[6] = light.z;
+      f32[7] = light.radius;
+    }
 
     // lightColor_intensity
     f32[8] = this.lightColorLinear.r;
@@ -706,7 +717,7 @@ export class WebGPUHybridRenderer {
 
     // rtParams0: aoRadius, envIntensity, fireflyClamp, giScaleInv
     f32[12] = this.config.aoRadius;
-    f32[13] = this.config.envIntensity;
+    f32[13] = light.skyIntensity;
     f32[14] = 20.0;
     f32[15] = 1.0 / this.config.giScale;
 
@@ -721,6 +732,12 @@ export class WebGPUHybridRenderer {
     u32[21] = this.fullHeight;
     u32[22] = outW;
     u32[23] = outH;
+
+    // sceneFlags: lightType (0=point, 1=sun), skyMode (0=studio, 1=daylight), cloudCoverage*1000
+    u32[24] = isSun ? 1 : 0;
+    u32[25] = light.skyMode === 'daylight' ? 1 : 0;
+    u32[26] = Math.round(THREE.MathUtils.clamp(light.cloudCoverage, 0, 1) * 1000);
+    u32[27] = 0;
 
     this.device.queue.writeBuffer(buf, 0, ab);
   }
@@ -1201,11 +1218,22 @@ export class WebGPUHybridRenderer {
     cf32.set(camera.projectionMatrixInverse.elements, 16);
 
     this.lightColorLinear.set(lightConfig.color);
+    const isSun = lightConfig.type === 'sun';
     // lightPos_rad
-    cf32[32] = lightConfig.x;
-    cf32[33] = lightConfig.y;
-    cf32[34] = lightConfig.z;
-    cf32[35] = lightConfig.radius;
+    if (isSun) {
+      const azim = THREE.MathUtils.degToRad(lightConfig.sunAzimuth);
+      const elev = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(lightConfig.sunElevation, 2, 89));
+      const cosE = Math.cos(elev);
+      cf32[32] = cosE * Math.sin(azim);
+      cf32[33] = Math.sin(elev);
+      cf32[34] = cosE * Math.cos(azim);
+      cf32[35] = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(lightConfig.sunAngularRadius, 0.15, 12));
+    } else {
+      cf32[32] = lightConfig.x;
+      cf32[33] = lightConfig.y;
+      cf32[34] = lightConfig.z;
+      cf32[35] = lightConfig.radius;
+    }
 
     // lightCol_int
     cf32[36] = this.lightColorLinear.r;
@@ -1225,16 +1253,16 @@ export class WebGPUHybridRenderer {
     cu32[46] = this.config.enableGI ? 1 : 0;
     cu32[47] = this.config.enableSpecular ? 1 : 0;
 
-    // view_unused
+    // view_scene: viewMode, lightType (0=point, 1=sun), skyMode (0=studio, 1=daylight), cloudCoverage*1000
     cu32[48] = HYBRID_VIEW_TO_INT[this.config.viewMode];
-    cu32[49] = 0;
-    cu32[50] = 0;
-    cu32[51] = 0;
+    cu32[49] = isSun ? 1 : 0;
+    cu32[50] = lightConfig.skyMode === 'daylight' ? 1 : 0;
+    cu32[51] = Math.round(THREE.MathUtils.clamp(lightConfig.cloudCoverage, 0, 1) * 1000);
 
     // params: aoStrength, giIntensity, envIntensity, exposure
     cf32[52] = this.config.aoStrength;
     cf32[53] = this.config.giIntensity;
-    cf32[54] = this.config.envIntensity;
+    cf32[54] = lightConfig.skyIntensity;
     cf32[55] = this.config.exposure;
 
     this.device.queue.writeBuffer(this.compositeUniformBuf, 0, compAb);

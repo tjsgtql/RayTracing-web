@@ -3,8 +3,16 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import GUI, { Controller } from 'lil-gui';
-import { SceneManager } from './scene/SceneManager';
+import campusModelUrl from '../models/campus_park.glb?url';
+import {
+  CAMPUS_CAMERA_PRESETS,
+  CameraPreset,
+  SceneManager,
+  ScenePresetId,
+  STUDIO_CAMERA_PRESET,
+} from './scene/SceneManager';
 import { ModelLoader } from './scene/GltfLoader';
+import { SkyBoxGenerator } from './scene/SkyBoxGenerator';
 import { PerfHud } from './ui/PerfHud';
 import {
   PathTraceRenderer,
@@ -33,6 +41,7 @@ class App {
 
   private sceneManager: SceneManager;
   private modelLoader: ModelLoader;
+  private skyBoxGenerator: SkyBoxGenerator;
   private pathTraceRenderer: PathTraceRenderer;
   private hybridRenderer: WebGPUHybridRenderer;
   private perfHud: PerfHud;
@@ -43,6 +52,9 @@ class App {
   private isDraggingLight = false;
   private webglBvhDirty = true;
   private webgpuBvhDirty = true;
+  private sceneLoadToken = 0;
+  private campusSizeLabel: string | null = null;
+  private loadingMessage: string | null = null;
 
   private raycaster = new THREE.Raycaster();
   private pointerDownPos = new THREE.Vector2();
@@ -60,7 +72,13 @@ class App {
     adaptiveConverge: true,
   };
 
+  private campusViewState = {
+    cameraPreset: CAMPUS_CAMERA_PRESETS[0].id,
+  };
+
   private lightControllers: Controller[] = [];
+  private sunLightCtrls: Controller[] = [];
+  private pointLightCtrls: Controller[] = [];
   private ptControllers: Controller[] = [];
   private hybridControllers: Controller[] = [];
   private svgfControllers: Controller[] = [];
@@ -68,9 +86,12 @@ class App {
   private ptFolder!: GUI;
   private hybridFolder!: GUI;
   private svgfFolder!: GUI;
+  private lightFolder!: GUI;
+  private campusMatFolder!: GUI;
 
-  // Context-dependent controllers toggled by mode or parent checkboxes
+  // Context-dependent controllers toggled by mode, scene, or parent checkboxes
   private ptMoveScaleCtrl!: Controller;
+  private ptAoRadiusCtrl!: Controller;
   private hybridGiScaleCtrl!: Controller;
   private hybridGiBouncesCtrl!: Controller;
   private hybridGiIntensityCtrl!: Controller;
@@ -80,7 +101,11 @@ class App {
   private svgfPtOnlyCtrls: Controller[] = [];
   private svgfSplitPosCtrl!: Controller;
   private rebuildBvhCtrl!: Controller;
+  private selectLightCtrl!: Controller;
+  private campusCamPresetCtrl!: Controller;
 
+  private btnSceneCampus!: HTMLElement;
+  private btnSceneStudio!: HTMLElement;
   private btnModeRaster!: HTMLElement;
   private btnModePT!: HTMLElement;
   private btnModeHybrid!: HTMLElement;
@@ -105,15 +130,15 @@ class App {
     this.renderer.autoClear = false;
 
     this.camera = new THREE.PerspectiveCamera(
-      50,
+      46,
       window.innerWidth / window.innerHeight,
-      0.1,
-      100
+      0.5,
+      2500
     );
-    this.camera.position.set(0, 2.7, 7.6);
 
     this.sceneManager = new SceneManager();
     this.modelLoader = new ModelLoader();
+    this.skyBoxGenerator = new SkyBoxGenerator(this.renderer);
     this.pathTraceRenderer = new PathTraceRenderer(this.renderer);
     this.hybridRenderer = new WebGPUHybridRenderer(this.webgpuCanvas);
     this.perfHud = new PerfHud();
@@ -121,10 +146,9 @@ class App {
     this.syncSharedSvgfToRenderers(false);
 
     this.orbitControls = new OrbitControls(this.camera, this.webglCanvas);
-    this.orbitControls.target.set(0, 1.8, -0.5);
     this.orbitControls.enableDamping = true;
     this.orbitControls.dampingFactor = 0.08;
-    this.orbitControls.update();
+    this.applyCameraPreset(CAMPUS_CAMERA_PRESETS[0], false);
 
     this.gizmoScene = new THREE.Scene();
     this.transformControls = new TransformControls(this.camera, this.webglCanvas);
@@ -173,12 +197,127 @@ class App {
     this.setupInteraction();
     this.setupDragAndDrop();
 
-    this.updateGuiVisibility();
-    this.ensureActiveBVHUpToDate();
-    this.initWebGPUAndActivate();
+    // Activate outdoor real-world-scale campus demo by default and auto-load campus_park.glb
+    void this.activateScenePreset('campus');
+    void this.initWebGPUAndActivate();
 
     window.addEventListener('resize', this.onResize);
     this.animate();
+  }
+
+  private applyCameraPreset(preset: CameraPreset, resetHistory = true): void {
+    this.camera.position.set(...preset.position);
+    this.orbitControls.target.set(...preset.target);
+    this.orbitControls.update();
+    if (resetHistory) {
+      this.pathTraceRenderer.resetAccumulation(false);
+      this.hybridRenderer.resetHistory(false);
+    }
+  }
+
+  private configureScaleForPreset(preset: ScenePresetId): void {
+    const isCampus = preset === 'campus';
+
+    if (isCampus) {
+      this.camera.fov = 46;
+      this.camera.near = 0.5;
+      this.camera.far = 2500;
+      this.orbitControls.minDistance = 2.0;
+      this.orbitControls.maxDistance = 950;
+      this.orbitControls.maxPolarAngle = Math.PI * 0.495;
+
+      // Outdoor meter-scale AO radius & crisp daylight exposure
+      this.hybridRenderer.config.aoRadius = 8.0;
+      this.hybridRenderer.config.aoStrength = 0.42;
+      this.hybridRenderer.config.giIntensity = 1.0;
+      this.hybridRenderer.config.exposure = 1.0;
+
+      this.pathTraceRenderer.config.aoRadius = 8.0;
+      this.pathTraceRenderer.config.exposure = 1.0;
+
+      this.hybridAoRadiusCtrl.min(0.5).max(25.0).step(0.5);
+      this.ptAoRadiusCtrl.min(0.5).max(25.0).step(0.5);
+    } else {
+      this.camera.fov = 50;
+      this.camera.near = 0.1;
+      this.camera.far = 100;
+      this.orbitControls.minDistance = 0.5;
+      this.orbitControls.maxDistance = 30;
+      this.orbitControls.maxPolarAngle = Math.PI;
+
+      this.hybridRenderer.config.aoRadius = 1.5;
+      this.hybridRenderer.config.aoStrength = 0.35;
+      this.hybridRenderer.config.giIntensity = 1.0;
+      this.hybridRenderer.config.exposure = 1.0;
+
+      this.pathTraceRenderer.config.aoRadius = 1.5;
+      this.pathTraceRenderer.config.exposure = 1.0;
+
+      this.hybridAoRadiusCtrl.min(0.2).max(4.0).step(0.05);
+      this.ptAoRadiusCtrl.min(0.2).max(4.0).step(0.05);
+    }
+
+    this.camera.updateProjectionMatrix();
+    this.hybridControllers.forEach((c) => c.updateDisplay());
+    this.ptControllers.forEach((c) => c.updateDisplay());
+  }
+
+  private async activateScenePreset(preset: ScenePresetId): Promise<void> {
+    const token = ++this.sceneLoadToken;
+    this.selectObject(null);
+
+    this.btnSceneCampus.classList.toggle('active-scene', preset === 'campus');
+    this.btnSceneStudio.classList.toggle('active-scene', preset === 'studio');
+
+    this.configureScaleForPreset(preset);
+
+    if (preset === 'studio') {
+      this.loadingMessage = null;
+      this.campusSizeLabel = null;
+      this.sceneManager.buildStudioScene();
+      this.applyCameraPreset(STUDIO_CAMERA_PRESET, false);
+      this.lightControllers.forEach((c) => c.updateDisplay());
+      this.updateGuiVisibility();
+      this.markSceneGeometryDirty();
+      this.updateSelectionLabel();
+      return;
+    }
+
+    // Outdoor real-world-scale Campus Park Demo
+    this.sceneManager.buildCampusEnvironmentBase();
+    this.refreshRasterSkybox();
+    this.campusViewState.cameraPreset = CAMPUS_CAMERA_PRESETS[0].id;
+    this.campusCamPresetCtrl.updateDisplay();
+    this.applyCameraPreset(CAMPUS_CAMERA_PRESETS[0], false);
+    this.lightControllers.forEach((c) => c.updateDisplay());
+    this.updateGuiVisibility();
+
+    this.loadingMessage = '正在自动载入室外园区模型 campus_park.glb (1:1 真实比例)...';
+    this.updateSelectionLabel();
+    this.markSceneGeometryDirty();
+
+    try {
+      const loaded = await this.modelLoader.loadFromUrl(campusModelUrl, {
+        name: 'CampusPark',
+        normalizeToSize: null, // Keep exact 1:1 real-world meters (~305m x 38m x 286m)
+        selectable: false,
+      });
+
+      // Ignore stale load if user switched scenes while fetching
+      if (token !== this.sceneLoadToken) return;
+
+      this.sceneManager.setCampusModel(loaded.root);
+      this.campusSizeLabel =
+        `${loaded.size.x.toFixed(0)}m × ${loaded.size.y.toFixed(1)}m × ${loaded.size.z.toFixed(0)}m`;
+      this.loadingMessage = null;
+      this.markSceneGeometryDirty();
+      this.updateSelectionLabel();
+    } catch (err) {
+      if (token !== this.sceneLoadToken) return;
+      console.error('Failed to auto-load campus_park.glb:', err);
+      this.loadingMessage = `园区模型自动载入失败: ${(err as Error).message}（仍可手动拖入 .glb）`;
+      this.updateSelectionLabel();
+    }
   }
 
   private syncSharedSvgfToRenderers(resetHistory: boolean): void {
@@ -214,6 +353,8 @@ class App {
     const isHybrid = this.activePipeline === 'hybrid';
     const isPT = this.activePipeline === 'pathtrace';
     const isRayTraced = isHybrid || isPT;
+    const isSun = this.sceneManager.lightConfig.type === 'sun';
+    const isCampus = this.sceneManager.activePreset === 'campus';
 
     // 1. Top-level pipeline folders: completely hide irrelevant pipelines
     setVisible(this.hybridFolder, isHybrid);
@@ -241,6 +382,23 @@ class App {
     setVisible(this.hybridGiIntensityCtrl, isHybrid && hCfg.enableGI);
     setVisible(this.hybridAoRadiusCtrl, isHybrid && hCfg.enableAO);
     setVisible(this.hybridAoStrengthCtrl, isHybrid && hCfg.enableAO);
+
+    // 5. Light controls & scene actions (Sun vs Point)
+    this.lightFolder.title(isSun ? '日光与天空 (Sun & Sky)' : '主光源 (Main Light)');
+    this.sunLightCtrls.forEach((c) => setVisible(c, isSun));
+    this.pointLightCtrls.forEach((c) => setVisible(c, !isSun));
+    setVisible(this.campusMatFolder, isCampus);
+    setVisible(this.selectLightCtrl, !isSun);
+    setVisible(this.campusCamPresetCtrl, isCampus);
+  }
+
+  private refreshRasterSkybox(): void {
+    if (this.sceneManager.lightConfig.type !== 'sun') return;
+    const { background, environment } = this.skyBoxGenerator.update(
+      this.renderer,
+      this.sceneManager.lightConfig
+    );
+    this.sceneManager.setRasterSkyMaps(background, environment);
   }
 
   private async initWebGPUAndActivate(): Promise<void> {
@@ -405,8 +563,8 @@ class App {
       .name('GI 间接光强度');
 
     this.hybridAoRadiusCtrl = this.hybridFolder
-      .add(hCfg, 'aoRadius', 0.2, 4.0, 0.05)
-      .name('RT AO 半径')
+      .add(hCfg, 'aoRadius', 0.5, 25.0, 0.5)
+      .name('RT AO 半径 (m)')
       .onChange(() => this.hybridRenderer.resetHistory(true));
 
     this.hybridAoStrengthCtrl = this.hybridFolder
@@ -510,19 +668,14 @@ class App {
       .add(ptCfg, 'maxSamples', 32, 2048, 32)
       .name('最大累积采样');
 
-    const cPtAoRad = this.ptFolder
-      .add(ptCfg, 'aoRadius', 0.2, 4.0, 0.05)
-      .name('RT AO 采样半径')
+    this.ptAoRadiusCtrl = this.ptFolder
+      .add(ptCfg, 'aoRadius', 0.5, 25.0, 0.5)
+      .name('RT AO 采样半径 (m)')
       .onChange(() => onPtParamChange(true));
 
     const cPtAoBlend = this.ptFolder
       .add(ptCfg, 'aoBlend', 0.0, 1.0, 0.05)
       .name('AO 叠加增强')
-      .onChange(() => onPtParamChange(true));
-
-    const cPtEnv = this.ptFolder
-      .add(ptCfg, 'envIntensity', 0.0, 2.0, 0.05)
-      .name('环境天光强度')
       .onChange(() => onPtParamChange(true));
 
     const cPtExp = this.ptFolder
@@ -537,9 +690,8 @@ class App {
       cPtBounces,
       cPtSpp,
       cPtMaxSpp,
-      cPtAoRad,
+      this.ptAoRadiusCtrl,
       cPtAoBlend,
-      cPtEnv,
       cPtExp
     );
 
@@ -587,7 +739,6 @@ class App {
       .name('静止自适应锐化收敛')
       .onChange(() => this.syncSharedSvgfToRenderers(false));
 
-    // PathTrace-only debug controls inside the unified SVGF panel (auto-hidden in Hybrid mode)
     const cSplitCompare = this.svgfFolder
       .add(ptCfg, 'splitCompare')
       .name('分屏对比 (左降噪/右原始)')
@@ -618,48 +769,138 @@ class App {
     );
 
     // =========================================================================
-    // 4. Shared Main Light Controls (always visible across all 3 modes)
+    // 4. Shared Main Light Controls (adapts between Outdoor Sun & Indoor Point Light)
     // =========================================================================
-    const lightFolder = this.gui.addFolder('主光源 (Main Light)');
+    this.lightFolder = this.gui.addFolder('日光与天空 (Sun & Sky)');
     const cfg = this.sceneManager.lightConfig;
 
     const onLightChanged = () => {
       this.sceneManager.applyLightConfig();
+      if (this.sceneManager.lightConfig.type === 'sun') {
+        this.refreshRasterSkybox();
+      }
       this.pathTraceRenderer.resetAccumulation(true);
       this.hybridRenderer.resetHistory(true);
     };
 
-    this.lightControllers.push(
-      lightFolder.addColor(cfg, 'color').name('颜色').onChange(onLightChanged),
-      lightFolder.add(cfg, 'intensity', 0, 100, 0.5).name('强度').onChange(onLightChanged),
-      lightFolder.add(cfg, 'radius', 0.05, 1.5, 0.02).name('光源半径 (软阴影)').onChange(onLightChanged),
-      lightFolder.add(cfg, 'x', -3.6, 3.6, 0.05).name('位置 X').onChange(onLightChanged),
-      lightFolder.add(cfg, 'y', 0.3, 4.7, 0.05).name('位置 Y').onChange(onLightChanged),
-      lightFolder.add(cfg, 'z', -3.6, 3.6, 0.05).name('位置 Z').onChange(onLightChanged)
-    );
-    lightFolder.open();
+    const cColor = this.lightFolder.addColor(cfg, 'color').name('光源颜色').onChange(onLightChanged);
+
+    // Sun controls (Outdoor Campus)
+    const cSunInt = this.lightFolder
+      .add(cfg, 'intensity', 0, 12, 0.1)
+      .name('太阳强度')
+      .onChange(onLightChanged);
+    const cSunAzim = this.lightFolder
+      .add(cfg, 'sunAzimuth', 0, 360, 1)
+      .name('太阳方位角 (°)')
+      .onChange(onLightChanged);
+    const cSunElev = this.lightFolder
+      .add(cfg, 'sunElevation', 5, 85, 1)
+      .name('太阳高度角 (°)')
+      .onChange(onLightChanged);
+    const cSunAng = this.lightFolder
+      .add(cfg, 'sunAngularRadius', 0.2, 8.0, 0.1)
+      .name('太阳张角 / 软阴影 (°)')
+      .onChange(onLightChanged);
+    const cCloudCov = this.lightFolder
+      .add(cfg, 'cloudCoverage', 0.0, 1.0, 0.02)
+      .name('晴空云量 (Clouds)')
+      .onChange(onLightChanged);
+
+    // Point light controls (Indoor Studio)
+    const cPtInt = this.lightFolder
+      .add(cfg, 'intensity', 0, 100, 0.5)
+      .name('光源强度')
+      .onChange(onLightChanged);
+    const cPtRad = this.lightFolder
+      .add(cfg, 'radius', 0.05, 1.5, 0.02)
+      .name('光源半径 (软阴影)')
+      .onChange(onLightChanged);
+    const cPtX = this.lightFolder.add(cfg, 'x', -3.6, 3.6, 0.05).name('位置 X').onChange(onLightChanged);
+    const cPtY = this.lightFolder.add(cfg, 'y', 0.3, 4.7, 0.05).name('位置 Y').onChange(onLightChanged);
+    const cPtZ = this.lightFolder.add(cfg, 'z', -3.6, 3.6, 0.05).name('位置 Z').onChange(onLightChanged);
+
+    // Shared Sky / Environment intensity
+    const cSkyInt = this.lightFolder
+      .add(cfg, 'skyIntensity', 0.0, 2.5, 0.05)
+      .name('天空/环境光强度')
+      .onChange(onLightChanged);
+
+    this.sunLightCtrls.push(cSunInt, cSunAzim, cSunElev, cSunAng, cCloudCov);
+    this.pointLightCtrls.push(cPtInt, cPtRad, cPtX, cPtY, cPtZ);
+    this.lightControllers.push(cColor, ...this.sunLightCtrls, ...this.pointLightCtrls, cSkyInt);
+    this.lightFolder.open();
 
     // =========================================================================
-    // 5. Quick Actions
+    // 4b. Campus Architectural Glass Material Tuning (Outdoor Campus only)
     // =========================================================================
-    const actionsFolder = this.gui.addFolder('快捷操作');
+    this.campusMatFolder = this.gui.addFolder('园区玻璃材质 (Glass PBR)');
+    const matCfg = this.sceneManager.campusMaterialConfig;
+    const onGlassChange = () => {
+      this.sceneManager.applyCampusMaterialTuning();
+    };
+    const onGlassCommit = () => {
+      this.sceneManager.applyCampusMaterialTuning();
+      this.markSceneGeometryDirty();
+    };
+    this.campusMatFolder
+      .add(matCfg, 'glassReflectivity', 0.2, 1.0, 0.02)
+      .name('玻璃反射强度')
+      .onChange(onGlassChange)
+      .onFinishChange(onGlassCommit);
+    this.campusMatFolder
+      .add(matCfg, 'glassRoughness', 0.02, 0.25, 0.005)
+      .name('玻璃粗糙度')
+      .onChange(onGlassChange)
+      .onFinishChange(onGlassCommit);
+    this.campusMatFolder.open();
+
+    // =========================================================================
+    // 5. Quick Actions & Camera Presets
+    // =========================================================================
+    const actionsFolder = this.gui.addFolder('视角与快捷操作');
+
+    const camPresetOptions: Record<string, string> = {};
+    for (const p of CAMPUS_CAMERA_PRESETS) {
+      camPresetOptions[p.label] = p.id;
+    }
+
+    this.campusCamPresetCtrl = actionsFolder
+      .add(this.campusViewState, 'cameraPreset', camPresetOptions)
+      .name('园区视角')
+      .onChange((id: string) => {
+        const found = CAMPUS_CAMERA_PRESETS.find((p) => p.id === id);
+        if (found) {
+          this.applyCameraPreset(found, true);
+        }
+      });
+
     const actions = {
+      loadDefaultModel: () => void this.loadDefaultCampusModel(),
       selectLight: () => this.selectObject(this.sceneManager.mainLightGroup),
       deleteSelected: () => this.deleteSelectedObject(),
       rebuildBvh: () => this.markSceneGeometryDirty(),
       resetCamera: () => {
-        this.camera.position.set(0, 2.7, 7.6);
-        this.orbitControls.target.set(0, 1.8, -0.5);
-        this.orbitControls.update();
+        if (this.sceneManager.activePreset === 'campus') {
+          this.campusViewState.cameraPreset = CAMPUS_CAMERA_PRESETS[0].id;
+          this.campusCamPresetCtrl.updateDisplay();
+          this.applyCameraPreset(CAMPUS_CAMERA_PRESETS[0], true);
+        } else {
+          this.applyCameraPreset(STUDIO_CAMERA_PRESET, true);
+        }
       },
     };
-    actionsFolder.add(actions, 'selectLight').name('选中主光源');
+    actionsFolder.add(actions, 'loadDefaultModel').name('导入默认园区模型');
+    this.selectLightCtrl = actionsFolder.add(actions, 'selectLight').name('选中主光源');
     actionsFolder.add(actions, 'deleteSelected').name('删除选中物体 (Del)');
     this.rebuildBvhCtrl = actionsFolder.add(actions, 'rebuildBvh').name('手动重建 BVH');
     actionsFolder.add(actions, 'resetCamera').name('重置相机视角');
+    actionsFolder.open();
   }
 
   private setupToolbar(): void {
+    this.btnSceneCampus = document.getElementById('btn-scene-campus')!;
+    this.btnSceneStudio = document.getElementById('btn-scene-studio')!;
     this.btnModeRaster = document.getElementById('btn-mode-raster')!;
     this.btnModePT = document.getElementById('btn-mode-pathtrace')!;
     this.btnModeHybrid = document.getElementById('btn-mode-hybrid')!;
@@ -668,8 +909,20 @@ class App {
     const btnScale = document.getElementById('btn-scale')!;
     const btnDeselect = document.getElementById('btn-deselect')!;
     const btnImport = document.getElementById('btn-import-gltf')!;
+    const btnLoadDefault = document.getElementById('btn-load-default')!;
     const fileInput = document.getElementById('file-gltf-input') as HTMLInputElement;
     const btnReset = document.getElementById('btn-reset-scene')!;
+
+    this.btnSceneCampus.addEventListener('click', () => {
+      if (this.sceneManager.activePreset !== 'campus') {
+        void this.activateScenePreset('campus');
+      }
+    });
+    this.btnSceneStudio.addEventListener('click', () => {
+      if (this.sceneManager.activePreset !== 'studio') {
+        void this.activateScenePreset('studio');
+      }
+    });
 
     this.btnModeRaster.addEventListener('click', () => this.setPipeline('raster'));
     this.btnModePT.addEventListener('click', () => this.setPipeline('pathtrace'));
@@ -688,6 +941,9 @@ class App {
     btnDeselect.addEventListener('click', () => this.selectObject(null));
 
     btnImport.addEventListener('click', () => fileInput.click());
+    btnLoadDefault.addEventListener('click', () => {
+      void this.loadDefaultCampusModel();
+    });
     fileInput.addEventListener('change', async () => {
       const file = fileInput.files?.[0];
       if (file) {
@@ -697,10 +953,7 @@ class App {
     });
 
     btnReset.addEventListener('click', () => {
-      this.selectObject(null);
-      this.sceneManager.buildDefaultScene();
-      this.lightControllers.forEach((c) => c.updateDisplay());
-      this.markSceneGeometryDirty();
+      void this.activateScenePreset(this.sceneManager.activePreset);
     });
 
     window.addEventListener('keydown', (e) => {
@@ -781,12 +1034,56 @@ class App {
     });
   }
 
+  private async loadDefaultCampusModel(): Promise<void> {
+    const isCampus = this.sceneManager.activePreset === 'campus';
+    const token = this.sceneLoadToken;
+    try {
+      this.loadingMessage = isCampus
+        ? '正在载入默认园区模型 campus_park.glb (1:1 真实比例)...'
+        : '正在导入默认园区模型 campus_park.glb (室内缩比)...';
+      this.updateSelectionLabel();
+
+      const loaded = await this.modelLoader.loadFromUrl(campusModelUrl, {
+        name: 'CampusPark',
+        normalizeToSize: isCampus ? null : 1.8,
+        position: isCampus ? new THREE.Vector3(0, 0, 0) : new THREE.Vector3(0, 0, 0.6),
+        selectable: !isCampus,
+      });
+
+      if (token !== this.sceneLoadToken) return;
+
+      if (isCampus) {
+        this.sceneManager.setCampusModel(loaded.root);
+        this.campusSizeLabel =
+          `${loaded.size.x.toFixed(0)}m × ${loaded.size.y.toFixed(1)}m × ${loaded.size.z.toFixed(0)}m`;
+      } else {
+        this.sceneManager.addImportedModel(loaded.root);
+        this.selectObject(loaded.root);
+      }
+
+      this.loadingMessage = null;
+      this.markSceneGeometryDirty();
+      this.updateSelectionLabel();
+    } catch (err) {
+      if (token !== this.sceneLoadToken) return;
+      console.error('Failed to load default campus model:', err);
+      this.loadingMessage = `默认模型载入失败: ${(err as Error).message}`;
+      this.updateSelectionLabel();
+    }
+  }
+
   private async importGltfFile(file: File): Promise<void> {
     try {
       this.selectionInfoEl.textContent = `正在加载 ${file.name} ...`;
-      const group = await this.modelLoader.loadFromFile(file);
-      this.sceneManager.addImportedModel(group);
-      this.selectObject(group);
+      const isCampus = this.sceneManager.activePreset === 'campus';
+      const loaded = await this.modelLoader.loadFromFile(file, {
+        // Outdoor campus preserves 1:1 real-world meters; indoor studio normalizes to ~1.8m
+        normalizeToSize: isCampus ? null : 1.8,
+        position: isCampus ? new THREE.Vector3(0, 0, 0) : new THREE.Vector3(0, 0, 0.6),
+        selectable: true,
+      });
+      this.sceneManager.addImportedModel(loaded.root);
+      this.selectObject(loaded.root);
       this.markSceneGeometryDirty();
     } catch (err) {
       console.error('Failed to load glTF/GLB:', err);
@@ -813,13 +1110,22 @@ class App {
   }
 
   private updateSelectionLabel(): void {
+    if (this.loadingMessage) {
+      this.selectionInfoEl.textContent = this.loadingMessage;
+      return;
+    }
+
     if (!this.selectedObject) {
       const modeHint =
         this.activePipeline === 'hybrid'
           ? `WebGPU 混合光追就绪 (${this.hybridRenderer.getAdapterName()}) | `
           : '';
+      const sceneHint =
+        this.sceneManager.activePreset === 'campus'
+          ? `室外园区 (1:1 真实比例${this.campusSizeLabel ? ` ${this.campusSizeLabel}` : ''}) | `
+          : '室内工坊 (8m × 8m × 5m) | ';
       this.selectionInfoEl.textContent =
-        `${modeHint}未选中物体（左键点击物体选中，W/E/R 移动/旋转/缩放，支持拖入 .glb / .gltf）`;
+        `${sceneHint}${modeHint}左键拖拽旋转视角，滚轮缩放，右键平移，支持拖入 .glb / .gltf`;
       return;
     }
     const p = this.selectedObject.position;
@@ -898,7 +1204,8 @@ class App {
       return;
     }
 
-    this.renderer.setClearColor(0x0d0f14, 1);
+    const bgHex = this.sceneManager.activePreset === 'campus' ? 0x8cb7e2 : 0x0d0f14;
+    this.renderer.setClearColor(bgHex, 1);
     this.renderer.clear();
 
     if (usePathTrace) {

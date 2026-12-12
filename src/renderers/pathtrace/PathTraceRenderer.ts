@@ -189,10 +189,13 @@ export class PathTraceRenderer {
         uLightColor: { value: new THREE.Vector3(1, 1, 1) },
         uLightIntensity: { value: 28 },
         uLightRadius: { value: 0.45 },
+        uLightType: { value: 0 },
+        uSkyMode: { value: 0 },
 
         uAoRadius: { value: 1.5 },
         uAoBlend: { value: 0.0 },
         uEnvIntensity: { value: 0.45 },
+        uCloudCoverage: { value: 0.52 },
         uFireflyClamp: { value: 20.0 },
       },
     });
@@ -497,7 +500,27 @@ export class PathTraceRenderer {
       // Keep pixel centers fixed when SVGF is active so G-Buffer edges stay rock-solid for reprojection
       tu.uEnableJitter.value = !shouldDenoise;
 
-      tu.uLightPos.value.set(lightConfig.x, lightConfig.y, lightConfig.z);
+      const isSun = lightConfig.type === 'sun';
+      if (isSun) {
+        const azim = THREE.MathUtils.degToRad(lightConfig.sunAzimuth);
+        const elev = THREE.MathUtils.degToRad(
+          THREE.MathUtils.clamp(lightConfig.sunElevation, 2, 89)
+        );
+        const cosE = Math.cos(elev);
+        tu.uLightPos.value.set(
+          cosE * Math.sin(azim),
+          Math.sin(elev),
+          cosE * Math.cos(azim)
+        );
+        tu.uLightRadius.value = THREE.MathUtils.degToRad(
+          THREE.MathUtils.clamp(lightConfig.sunAngularRadius, 0.15, 12)
+        );
+      } else {
+        tu.uLightPos.value.set(lightConfig.x, lightConfig.y, lightConfig.z);
+        tu.uLightRadius.value = lightConfig.radius;
+      }
+      tu.uLightType.value = isSun ? 1 : 0;
+      tu.uSkyMode.value = lightConfig.skyMode === 'daylight' ? 1 : 0;
       this.lightColorLinear.set(lightConfig.color);
       tu.uLightColor.value.set(
         this.lightColorLinear.r,
@@ -505,11 +528,11 @@ export class PathTraceRenderer {
         this.lightColorLinear.b
       );
       tu.uLightIntensity.value = lightConfig.intensity;
-      tu.uLightRadius.value = lightConfig.radius;
 
       tu.uAoRadius.value = this.config.aoRadius;
       tu.uAoBlend.value = this.config.aoBlend;
-      tu.uEnvIntensity.value = this.config.envIntensity;
+      tu.uEnvIntensity.value = lightConfig.skyIntensity;
+      tu.uCloudCoverage.value = lightConfig.cloudCoverage;
       tu.uFireflyClamp.value = this.config.fireflyClamp;
 
       this.renderer.setRenderTarget(currGBuf);

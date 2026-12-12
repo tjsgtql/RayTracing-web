@@ -120,19 +120,21 @@ body,
 /* Top Toolbar */
 #toolbar {
   top: 14px;
-  left: 50%;
+  left: calc(50% - 24px);
   transform: translateX(-50%);
+  max-width: calc(100vw - 566px);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
-  white-space: nowrap;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 7px;
 }
 
 .tool-group {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 .tool-divider {
@@ -146,9 +148,9 @@ body,
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.05);
   color: #dce3f0;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
-  padding: 5px 8px;
+  padding: 4px 7px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
@@ -175,6 +177,12 @@ body,
 .tool-btn.active-hybrid {
   background: rgba(168, 85, 247, 0.3);
   border-color: rgba(192, 132, 252, 0.8);
+  color: #ffffff;
+}
+
+.tool-btn.active-scene {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(251, 191, 36, 0.75);
   color: #ffffff;
 }
 

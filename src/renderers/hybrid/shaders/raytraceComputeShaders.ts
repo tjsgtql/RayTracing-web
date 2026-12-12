@@ -34,11 +34,12 @@ struct MaterialData {
 // All vec4/uvec4 aligned to 16 bytes
 struct RTUniforms {
   cameraPos_frame       : vec4<f32>, // xyz = cameraPos, w = frame
-  lightPos_radius       : vec4<f32>, // xyz = lightPos,  w = lightRadius
+  lightPos_radius       : vec4<f32>, // point: xyz=pos, w=radius; sun: xyz=dirToSun, w=angularRadiusRad
   lightColor_intensity  : vec4<f32>, // rgb = linearColor, w = lightIntensity
   rtParams0             : vec4<f32>, // x = aoRadius, y = envIntensity, z = fireflyClamp, w = giScaleInv
   rtCounts              : vec4<u32>, // x = shadowSpp, y = aoSpp, z = giBounces, w = giSpp
   fullRes_outRes        : vec4<u32>, // xy = gbufferRes, zw = outputRes
+  sceneFlags            : vec4<u32>, // x = lightType (0=point, 1=sun), y = skyMode (0=studio, 1=daylight), z = cloudCoverage*1000
 };
 
 // Group 0: Scene Geometry & BVH Storage Buffers (shared across all RT passes)
@@ -284,7 +285,107 @@ fn intersectSphere(ro : vec3<f32>, rd : vec3<f32>, center : vec3<f32>, radius : 
   return select(-1.0, t, t > 0.0);
 }
 
-fn evalEnvironment(dir : vec3<f32>) -> vec3<f32> {
+fn skyHash21(pIn : vec2<f32>) -> f32 {
+  var p = fract(pIn * vec2<f32>(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+fn skyValueNoise(p : vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = skyHash21(i);
+  let b = skyHash21(i + vec2<f32>(1.0, 0.0));
+  let c = skyHash21(i + vec2<f32>(0.0, 1.0));
+  let d = skyHash21(i + vec2<f32>(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn skyFbmClouds(pIn : vec2<f32>) -> f32 {
+  var p = pIn;
+  var sum = 0.0;
+  var amp = 0.52;
+  for (var i = 0; i < 4; i += 1) {
+    sum += amp * skyValueNoise(p);
+    p = vec2<f32>(0.80 * p.x - 0.60 * p.y, 0.60 * p.x + 0.80 * p.y) * 2.04 + vec2<f32>(11.7, 7.3);
+    amp *= 0.50;
+  }
+  return sum;
+}
+
+fn evalCloudDensity(uv : vec2<f32>, coverage : f32) -> f32 {
+  let warp = vec2<f32>(
+    skyFbmClouds(uv * 0.36 + vec2<f32>(3.1, 1.7)),
+    skyFbmClouds(uv * 0.36 + vec2<f32>(8.4, 5.2))
+  );
+  let base = skyFbmClouds(uv * 0.45 + (warp - vec2<f32>(0.5)) * 0.72);
+  let detail = skyFbmClouds(uv * 1.55 + vec2<f32>(4.3, 9.1));
+  let raw = clamp((base * 0.74 + detail * 0.26 - 0.28) / 0.44, 0.0, 1.0);
+  let threshold = mix(0.88, 0.26, clamp(coverage, 0.0, 1.0));
+  return smoothstep(threshold, threshold + 0.18, raw);
+}
+
+fn evalEnvironment(dir : vec3<f32>, detailedSky : bool) -> vec3<f32> {
+  if (uRT.sceneFlags.y == 1u) {
+    let sunDir = normalize(uRT.lightPos_radius.xyz);
+    let sunCol = uRT.lightColor_intensity.rgb;
+    let y = clamp(dir.y, 0.0, 1.0);
+    let coverage = clamp(f32(uRT.sceneFlags.z) * 0.001, 0.0, 1.0);
+
+    let zenithCol = vec3<f32>(0.06, 0.25, 0.76);
+    let midSkyCol = vec3<f32>(0.16, 0.46, 0.90);
+    let horizonCol = vec3<f32>(0.64, 0.81, 0.96);
+
+    var sky = mix(midSkyCol, zenithCol, pow(y, 0.55));
+    sky = mix(sky, horizonCol, pow(1.0 - y, 5.0));
+
+    let sunCos = max(dot(dir, sunDir), 0.0);
+    sky += sunCol * (pow(sunCos, 6.0) * 0.16 + pow(sunCos, 64.0) * 0.45);
+
+    if (dir.y < 0.0) {
+      let groundT = clamp(-dir.y * 4.5, 0.0, 1.0);
+      sky = mix(horizonCol, vec3<f32>(0.26, 0.27, 0.28), groundT);
+    } else if (detailedSky) {
+      var totalCloud = 0.0;
+      if (dir.y > 0.005 && coverage > 0.01) {
+        let domeY = dir.y + 0.16;
+        let cloudUv = (dir.xz / domeY) * 1.15 + vec2<f32>(0.8, 1.2);
+        let d = evalCloudDensity(cloudUv, coverage);
+
+        let cirrusUv = (dir.xz / (dir.y + 0.24)) * vec2<f32>(1.45, 0.45) + vec2<f32>(5.2, 2.8);
+        let cirrus = smoothstep(0.58, 0.84, skyFbmClouds(cirrusUv)) * 0.26 * coverage;
+
+        let sunStep = sunDir.xz / max(sunDir.y + 0.35, 0.45);
+        let dSun = evalCloudDensity(cloudUv + sunStep * 0.26, coverage);
+        let lit = clamp(0.58 + (d - dSun) * 1.75, 0.12, 1.0);
+
+        let cloudDark = vec3<f32>(0.42, 0.56, 0.75);
+        let cloudBright = vec3<f32>(1.58, 1.54, 1.48) * mix(vec3<f32>(1.0), sunCol, 0.30);
+        var cloudCol = mix(cloudDark, cloudBright, lit);
+        cloudCol += sunCol * pow(sunCos, 8.0) * 0.65 * (1.0 - d * 0.40);
+
+        let horizonFade = smoothstep(0.005, 0.09, dir.y);
+        totalCloud = clamp(d * horizonFade, 0.0, 1.0);
+
+        sky = mix(sky, vec3<f32>(1.18, 1.20, 1.24), cirrus * horizonFade * (1.0 - totalCloud));
+        sky = mix(sky, cloudCol, totalCloud);
+      }
+
+      if (uRT.sceneFlags.x == 1u) {
+        let angRad = max(uRT.lightPos_radius.w, 0.008);
+        let cosDisc = cos(angRad);
+        let disc = smoothstep(cosDisc - 0.0008, cosDisc, sunCos);
+        sky += sunCol * disc * 6.5 * (1.0 - totalCloud * 0.85);
+      }
+    } else {
+      // Smooth cloud sky brightness contribution for low-noise diffuse GI
+      sky = mix(sky, vec3<f32>(0.76, 0.82, 0.90), coverage * 0.28 * smoothstep(0.0, 0.35, dir.y));
+    }
+
+    return sky * uRT.rtParams0.y;
+  }
+
   let t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
   let sky = mix(vec3<f32>(0.04, 0.05, 0.07), vec3<f32>(0.14, 0.19, 0.28), t);
   return sky * uRT.rtParams0.y;
@@ -330,9 +431,44 @@ fn fetchHitSurface(hit : HitInfo) -> HitSurface {
   return s;
 }
 
-// Sample visibility & direct diffuse radiance from the main spherical area light
+fn computeRayBias(viewDist : f32) -> f32 {
+  if (uRT.sceneFlags.x == 1u) {
+    // Scale-safe bias for large outdoor scenes (e.g., 300m campus at 150-300m camera distance)
+    return clamp(0.00035 * viewDist, 0.014, 0.085);
+  }
+  return max(0.014, 0.0028 * viewDist);
+}
+
+// Sample visibility & direct diffuse weight from main light (point sphere OR directional sun disk)
 fn sampleMainLightShadow(hitPos : vec3<f32>, normal : vec3<f32>, uSample : vec2<f32>) -> vec2<f32> {
-  // Returns vec2(visibility, solidAngle * NdotL)
+  // Point mode returns vec2(visibility, solidAngle * NdotL)
+  // Sun mode returns   vec2(visibility, NdotL)
+  let viewDist = length(hitPos - uRT.cameraPos_frame.xyz);
+  let bias = computeRayBias(viewDist);
+
+  if (uRT.sceneFlags.x == 1u) {
+    let sunDir = normalize(uRT.lightPos_radius.xyz);
+    let angRad = clamp(uRT.lightPos_radius.w, 0.002, 0.25);
+    let cosThetaMax = cos(angRad);
+    let cosTheta = 1.0 - uSample.x * (1.0 - cosThetaMax);
+    let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    let phi = 2.0 * PI * uSample.y;
+
+    let onb = buildONB(sunDir);
+    let lightDir = normalize(onb * vec3<f32>(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta));
+    let ndl = dot(normal, lightDir);
+    if (ndl <= 0.0) {
+      return vec2<f32>(0.0, 0.0);
+    }
+
+    let origin = hitPos + normal * bias;
+    let occluded = bvhIntersectAnyHit(origin, lightDir, 1e5);
+    if (occluded) {
+      return vec2<f32>(0.0, 0.0);
+    }
+    return vec2<f32>(1.0, ndl);
+  }
+
   let lightPos = uRT.lightPos_radius.xyz;
   let R = max(uRT.lightPos_radius.w, 0.02);
   let toLight = lightPos - hitPos;
@@ -369,8 +505,6 @@ fn sampleMainLightShadow(hitPos : vec3<f32>, normal : vec3<f32>, uSample : vec2<
     return vec2<f32>(0.0, 0.0);
   }
 
-  let viewDist = length(hitPos - uRT.cameraPos_frame.xyz);
-  let bias = max(0.014, 0.0028 * viewDist);
   let origin = hitPos + normal * bias;
   let occluded = bvhIntersectAnyHit(origin, lightDir, max(maxRayDist - bias, 0.0));
   if (occluded) {
@@ -380,12 +514,16 @@ fn sampleMainLightShadow(hitPos : vec3<f32>, normal : vec3<f32>, uSample : vec2<
 }
 
 fn evalMainLightDirectDiffuse(hitPos : vec3<f32>, normal : vec3<f32>, albedo : vec3<f32>, uSample : vec2<f32>) -> vec3<f32> {
-  let R = max(uRT.lightPos_radius.w, 0.02);
-  let lightRadiance = (uRT.lightColor_intensity.rgb * uRT.lightColor_intensity.w) / (PI * R * R);
   let visWeight = sampleMainLightShadow(hitPos, normal, uSample);
   if (visWeight.x <= 0.0) {
     return vec3<f32>(0.0);
   }
+  if (uRT.sceneFlags.x == 1u) {
+    let sunIrradiance = uRT.lightColor_intensity.rgb * uRT.lightColor_intensity.w;
+    return (albedo * INV_PI) * sunIrradiance * visWeight.y;
+  }
+  let R = max(uRT.lightPos_radius.w, 0.02);
+  let lightRadiance = (uRT.lightColor_intensity.rgb * uRT.lightColor_intensity.w) / (PI * R * R);
   return (albedo * INV_PI) * lightRadiance * visWeight.y;
 }
 
@@ -452,7 +590,7 @@ fn traceAO(@builtin(global_invocation_id) gid : vec3<u32>) {
   let spp = max(uRT.rtCounts.y, 1u);
   let pixF = vec2<f32>(gid.xy);
 
-  let bias = max(0.014, 0.0028 * posDepth.w);
+  let bias = computeRayBias(posDepth.w);
   let origin = worldPos + normal * bias;
   var aoSum = 0.0;
   for (var s = 0u; s < spp; s += 1u) {
@@ -494,7 +632,7 @@ fn traceGI(@builtin(global_invocation_id) gid : vec3<u32>) {
   var seed = pcgHash(gid.x + gid.y * 65537u + frame * 16777619u);
   var giSum = vec3<f32>(0.0);
 
-  let primaryBias = max(0.014, 0.0028 * posDepth.w);
+  let primaryBias = computeRayBias(posDepth.w);
   for (var s = 0u; s < spp; s += 1u) {
     let u0 = sampleBlueR2(pixF, frame * spp + s, 2.0);
     var rayOrigin = primaryPos + primaryNormal * primaryBias;
@@ -507,7 +645,7 @@ fn traceGI(@builtin(global_invocation_id) gid : vec3<u32>) {
     for (var b = 0u; b < maxBounces; b += 1u) {
       let hit = bvhIntersectClosest(rayOrigin, rayDir);
       if (!hit.hit) {
-        sampleIrr += throughput * evalEnvironment(rayDir);
+        sampleIrr += throughput * evalEnvironment(rayDir, false);
         break;
       }
 
@@ -528,7 +666,7 @@ fn traceGI(@builtin(global_invocation_id) gid : vec3<u32>) {
       throughput *= diffAlbedo;
       let uNext = vec2<f32>(rand(&seed), rand(&seed));
       rayDir = sampleCosineHemisphere(surf.normal, uNext);
-      rayOrigin = hitPos + hit.geomNorm * 0.003;
+      rayOrigin = hitPos + hit.geomNorm * select(0.003, 0.015, uRT.sceneFlags.x == 1u);
     }
 
     let maxC = max(sampleIrr.r, max(sampleIrr.g, sampleIrr.b));
@@ -587,28 +725,34 @@ fn traceSpecular(@builtin(global_invocation_id) gid : vec3<u32>) {
     return;
   }
 
-  let specBias = max(0.014, 0.0028 * posDepth.w);
+  let specBias = computeRayBias(posDepth.w);
   let rayOrigin = primaryPos + primaryNormal * specBias;
   let hit = bvhIntersectClosest(rayOrigin, rayDir);
 
-  let lightPos = uRT.lightPos_radius.xyz;
-  let R = max(uRT.lightPos_radius.w, 0.02);
-  let lightDist = intersectSphere(rayOrigin, rayDir, lightPos, R);
-  let hitLight = lightDist > 0.0 && (!hit.hit || lightDist < hit.dist);
+  let isSun = uRT.sceneFlags.x == 1u;
+  var hitLight = false;
+  if (!isSun) {
+    let lightPos = uRT.lightPos_radius.xyz;
+    let R = max(uRT.lightPos_radius.w, 0.02);
+    let lightDist = intersectSphere(rayOrigin, rayDir, lightPos, R);
+    hitLight = lightDist > 0.0 && (!hit.hit || lightDist < hit.dist);
+  }
 
   var refl = vec3<f32>(0.0);
   if (hitLight) {
+    let R = max(uRT.lightPos_radius.w, 0.02);
     let lightRadiance = (uRT.lightColor_intensity.rgb * uRT.lightColor_intensity.w) / (PI * R * R);
     refl = lightRadiance;
   } else if (!hit.hit) {
-    refl = evalEnvironment(rayDir);
+    refl = evalEnvironment(rayDir, true);
   } else {
     let hitPos = rayOrigin + rayDir * hit.dist;
     let surf = fetchHitSurface(hit);
     let uL = sampleBlueR2(pixF, frame, 5.0);
     let direct = evalMainLightDirectDiffuse(hitPos, surf.normal, surf.albedo, uL);
-    // Add subtle ambient bounce estimate so reflected shadowed walls aren't pitch black
-    let approxAmbient = surf.albedo * 0.06 * (0.5 + 0.5 * surf.normal.y);
+    // Add sky-tinted ambient bounce estimate so reflected shadowed walls stay lively
+    let ambScale = select(0.06, 0.36 * uRT.rtParams0.y, uRT.sceneFlags.y == 1u);
+    let approxAmbient = surf.albedo * ambScale * (0.45 + 0.55 * surf.normal.y);
     refl = surf.emissive + direct + approxAmbient;
   }
 

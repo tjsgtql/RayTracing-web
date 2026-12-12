@@ -32,6 +32,11 @@
       <!-- Top Toolbar -->
       <div id="toolbar" class="hud-panel">
         <div class="tool-group">
+          <button id="btn-scene-campus" class="tool-btn active-scene" title="切换到 1:1 真实比例室外园区 Demo (默认自动载入 campus_park.glb)">室外园区</button>
+          <button id="btn-scene-studio" class="tool-btn" title="切换到室内 Cornell 光照工坊 Demo">室内工坊</button>
+        </div>
+        <div class="tool-divider"></div>
+        <div class="tool-group">
           <button id="btn-mode-raster" class="tool-btn" title="切换到 WebGL2 光栅化渲染">光栅化</button>
           <button id="btn-mode-pathtrace" class="tool-btn active-pt" title="切换到 WebGL2 路径追踪 + SVGF">路径追踪</button>
           <button id="btn-mode-hybrid" class="tool-btn" title="切换到 WebGPU 实时混合光追 (G-Buffer + Shadow/AO/GI + SVGF)">混合光追 (WebGPU)</button>
@@ -46,8 +51,9 @@
         <div class="tool-divider"></div>
         <div class="tool-group">
           <button id="btn-import-gltf" class="tool-btn primary">导入 glTF</button>
+          <button id="btn-load-default" class="tool-btn" title="载入默认园区模型 (campus_park.glb)">导入默认模型</button>
           <input id="file-gltf-input" type="file" accept=".gltf,.glb" style="display: none" />
-          <button id="btn-reset-scene" class="tool-btn" title="重置默认场景">重置</button>
+          <button id="btn-reset-scene" class="tool-btn" title="重置当前场景">重置</button>
         </div>
       </div>
 

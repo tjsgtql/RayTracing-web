@@ -44,10 +44,13 @@ uniform vec3 uLightPos;
 uniform vec3 uLightColor;
 uniform float uLightIntensity;
 uniform float uLightRadius;
+uniform int uLightType; // 0 = point sphere light, 1 = directional sun disk
+uniform int uSkyMode;   // 0 = studio backdrop, 1 = outdoor daylight sky
 
 uniform float uAoRadius;
 uniform float uAoBlend;
 uniform float uEnvIntensity;
+uniform float uCloudCoverage;
 uniform float uFireflyClamp;
 
 in vec2 vUv;
@@ -269,19 +272,153 @@ SurfaceMaterial fetchMaterial(uint matIdx, vec2 uv) {
   return m;
 }
 
-// --- Soft Environment Sky ---
-vec3 evalEnvironment(vec3 dir) {
+// --- Soft Environment / Physical Sunny Sky with Volumetric-Lit Cumulus Clouds ---
+float skyHash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float skyValueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = skyHash21(i);
+  float b = skyHash21(i + vec2(1.0, 0.0));
+  float c = skyHash21(i + vec2(0.0, 1.0));
+  float d = skyHash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float skyFbmClouds(vec2 p) {
+  const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+  float sum = 0.0;
+  float amp = 0.52;
+  for (int i = 0; i < 5; i++) {
+    sum += amp * skyValueNoise(p);
+    p = rot * p * 2.04 + vec2(11.7, 7.3);
+    amp *= 0.50;
+  }
+  return sum;
+}
+
+float evalCloudDensity(vec2 uv, float coverage) {
+  vec2 warp = vec2(
+    skyFbmClouds(uv * 0.36 + vec2(3.1, 1.7)),
+    skyFbmClouds(uv * 0.36 + vec2(8.4, 5.2))
+  );
+  float base = skyFbmClouds(uv * 0.45 + (warp - 0.5) * 0.72);
+  float detail = skyFbmClouds(uv * 1.55 + vec2(4.3, 9.1));
+  float raw = clamp((base * 0.74 + detail * 0.26 - 0.28) / 0.44, 0.0, 1.0);
+  float threshold = mix(0.88, 0.26, clamp(coverage, 0.0, 1.0));
+  return smoothstep(threshold, threshold + 0.18, raw);
+}
+
+vec3 evalEnvironment(vec3 dir, bool detailedSky) {
+  if (uSkyMode == 1) {
+    vec3 sunDir = normalize(uLightPos);
+    float y = clamp(dir.y, 0.0, 1.0);
+    float coverage = clamp(uCloudCoverage, 0.0, 1.0);
+
+    vec3 zenithCol = vec3(0.06, 0.25, 0.76);
+    vec3 midSkyCol = vec3(0.16, 0.46, 0.90);
+    vec3 horizonCol = vec3(0.64, 0.81, 0.96);
+
+    vec3 sky = mix(midSkyCol, zenithCol, pow(y, 0.55));
+    sky = mix(sky, horizonCol, pow(1.0 - y, 5.0));
+
+    float sunCos = max(dot(dir, sunDir), 0.0);
+    sky += uLightColor * (pow(sunCos, 6.0) * 0.16 + pow(sunCos, 64.0) * 0.45);
+
+    if (dir.y < 0.0) {
+      float groundT = clamp(-dir.y * 4.5, 0.0, 1.0);
+      sky = mix(horizonCol, vec3(0.26, 0.27, 0.28), groundT);
+    } else if (detailedSky) {
+      float totalCloud = 0.0;
+      if (dir.y > 0.005 && coverage > 0.01) {
+        float domeY = dir.y + 0.16;
+        vec2 cloudUv = (dir.xz / domeY) * 1.15 + vec2(0.8, 1.2);
+        float d = evalCloudDensity(cloudUv, coverage);
+
+        vec2 cirrusUv = (dir.xz / (dir.y + 0.24)) * vec2(1.45, 0.45) + vec2(5.2, 2.8);
+        float cirrus = smoothstep(0.58, 0.84, skyFbmClouds(cirrusUv)) * 0.26 * coverage;
+
+        vec2 sunStep = sunDir.xz / max(sunDir.y + 0.35, 0.45);
+        float dSun = evalCloudDensity(cloudUv + sunStep * 0.26, coverage);
+        float lit = clamp(0.58 + (d - dSun) * 1.75, 0.12, 1.0);
+
+        vec3 cloudDark = vec3(0.42, 0.56, 0.75);
+        vec3 cloudBright = vec3(1.58, 1.54, 1.48) * mix(vec3(1.0), uLightColor, 0.30);
+        vec3 cloudCol = mix(cloudDark, cloudBright, lit);
+        cloudCol += uLightColor * pow(sunCos, 8.0) * 0.65 * (1.0 - d * 0.40);
+
+        float horizonFade = smoothstep(0.005, 0.09, dir.y);
+        totalCloud = clamp(d * horizonFade, 0.0, 1.0);
+
+        sky = mix(sky, vec3(1.18, 1.20, 1.24), cirrus * horizonFade * (1.0 - totalCloud));
+        sky = mix(sky, cloudCol, totalCloud);
+      }
+
+      if (uLightType == 1) {
+        float angRad = max(uLightRadius, 0.008);
+        float cosDisc = cos(angRad);
+        float disc = smoothstep(cosDisc - 0.0008, cosDisc, sunCos);
+        sky += uLightColor * disc * 6.5 * (1.0 - totalCloud * 0.85);
+      }
+    } else {
+      sky = mix(sky, vec3(0.76, 0.82, 0.90), coverage * 0.28 * smoothstep(0.0, 0.35, dir.y));
+    }
+
+    return sky * uEnvIntensity;
+  }
+
   float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
   vec3 sky = mix(vec3(0.04, 0.05, 0.07), vec3(0.14, 0.19, 0.28), t);
   return sky * uEnvIntensity;
 }
 
-// --- Sample Main Spherical Area Light (Next Event Estimation) ---
+float computeRayBias(float dist) {
+  if (uLightType == 1) {
+    return clamp(0.00025 * dist, 0.004, 0.06);
+  }
+  return 0.0015;
+}
+
+// --- Sample Main Light (Spherical Area Light OR Directional Sun Disk NEE) ---
 vec3 sampleMainLightDirect(
   vec3 hitPos, vec3 geomNormal, vec3 shadingNormal, vec3 viewDir,
-  SurfaceMaterial mat, vec2 uSample, out float outVisibility
+  SurfaceMaterial mat, vec2 uSample, float rayBias, out float outVisibility
 ) {
   outVisibility = 0.0;
+
+  if (uLightType == 1) {
+    vec3 sunDir = normalize(uLightPos);
+    float angRad = clamp(uLightRadius, 0.002, 0.25);
+    float cosThetaMax = cos(angRad);
+    float cosTheta = 1.0 - uSample.x * (1.0 - cosThetaMax);
+    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    float phi = 2.0 * PI * uSample.y;
+
+    vec3 u, v;
+    buildONB(sunDir, u, v);
+    vec3 lightDir = normalize(u * (cos(phi) * sinTheta) + v * (sin(phi) * sinTheta) + sunDir * cosTheta);
+
+    float NdotL = dot(shadingNormal, lightDir);
+    if (NdotL <= 0.0 || dot(geomNormal, lightDir) <= 0.0) {
+      return vec3(0.0);
+    }
+
+    vec3 shadowOrigin = hitPos + geomNormal * rayBias;
+    bool occluded = bvhIntersectAnyHit(shadowOrigin, lightDir, 1e5);
+    if (occluded) {
+      return vec3(0.0);
+    }
+
+    outVisibility = 1.0;
+    vec3 brdf = evalBRDF(shadingNormal, viewDir, lightDir, mat.albedo, mat.roughness, mat.metalness);
+    return brdf * NdotL * (uLightColor * uLightIntensity);
+  }
+
   vec3 toLight = uLightPos - hitPos;
   float dist2 = dot(toLight, toLight);
   float dist = sqrt(dist2);
@@ -320,7 +457,7 @@ vec3 sampleMainLightDirect(
     return vec3(0.0);
   }
 
-  vec3 shadowOrigin = hitPos + geomNormal * 0.0015;
+  vec3 shadowOrigin = hitPos + geomNormal * rayBias;
   bool occluded = bvhIntersectAnyHit(shadowOrigin, lightDir, maxRayDist);
   if (occluded) {
     return vec3(0.0);
@@ -332,12 +469,12 @@ vec3 sampleMainLightDirect(
 }
 
 // --- Ray-Traced Ambient Occlusion Sample ---
-float traceAOSample(vec3 hitPos, vec3 geomNormal, vec3 shadingNormal, vec2 uSample) {
+float traceAOSample(vec3 hitPos, vec3 geomNormal, vec3 shadingNormal, vec2 uSample, float rayBias) {
   vec3 aoDir = sampleCosineHemisphereU(shadingNormal, uSample);
   if (dot(aoDir, geomNormal) <= 0.0) {
     aoDir = sampleCosineHemisphereU(geomNormal, uSample);
   }
-  vec3 origin = hitPos + geomNormal * 0.0015;
+  vec3 origin = hitPos + geomNormal * rayBias;
   bool hit = bvhIntersectAnyHit(origin, aoDir, uAoRadius);
   return hit ? 0.0 : 1.0;
 }
@@ -382,8 +519,8 @@ vec3 tracePath(
       uBvh, rayOrigin, rayDir, faceIndices, faceNormal, barycoord, side, hitDist
     );
 
-    float lightDist = intersectSphere(rayOrigin, rayDir, uLightPos, R);
-    bool hitLight = lightDist > 0.0 && (!hitGeo || lightDist < hitDist);
+    float lightDist = (uLightType == 0) ? intersectSphere(rayOrigin, rayDir, uLightPos, R) : -1.0;
+    bool hitLight = (uLightType == 0) && lightDist > 0.0 && (!hitGeo || lightDist < hitDist);
 
     if (hitLight) {
       if (bounce == 0) {
@@ -415,11 +552,12 @@ vec3 tracePath(
       if (uRenderMode == 3 && bounce == 0) {
         return vec3(0.0);
       }
-      radiance += throughput * evalEnvironment(rayDir);
+      radiance += throughput * evalEnvironment(rayDir, prevWasSpecular || bounce == 0);
       break;
     }
 
     vec3 hitPos = rayOrigin + rayDir * hitDist;
+    float rayBias = computeRayBias(hitDist);
     vec3 geomNormal = normalize(faceNormal);
 
     vec3 interpNormal = textureSampleBarycoord(uNormalTex, barycoord, faceIndices.xyz).xyz;
@@ -455,15 +593,15 @@ vec3 tracePath(
 
       if (uRenderMode == 2) {
         vec2 uAo = sampleBlueR2(pixelPos, globalSampleIdx, 1);
-        float ao = traceAOSample(hitPos, geomNormal, shadingNormal, uAo);
+        float ao = traceAOSample(hitPos, geomNormal, shadingNormal, uAo, rayBias);
         return vec3(ao);
       }
 
       if (uRenderMode == 1) {
         vec2 uLight = sampleBlueR2(pixelPos, globalSampleIdx, 0);
         float vis = 0.0;
-        sampleMainLightDirect(hitPos, geomNormal, shadingNormal, V, mat, uLight, vis);
-        vec3 toL = normalize(uLightPos - hitPos);
+        sampleMainLightDirect(hitPos, geomNormal, shadingNormal, V, mat, uLight, rayBias, vis);
+        vec3 toL = (uLightType == 1) ? normalize(uLightPos) : normalize(uLightPos - hitPos);
         float ndl = max(dot(shadingNormal, toL), 0.0);
         return vec3(vis * (0.25 + 0.75 * ndl));
       }
@@ -481,7 +619,7 @@ vec3 tracePath(
 
     float shadowVis = 0.0;
     vec3 directContrib = sampleMainLightDirect(
-      hitPos, geomNormal, shadingNormal, V, mat, uLight, shadowVis
+      hitPos, geomNormal, shadingNormal, V, mat, uLight, rayBias, shadowVis
     );
 
     if (uRenderMode == 3) {
@@ -492,7 +630,7 @@ vec3 tracePath(
       float aoFactor = 1.0;
       if (bounce == 0 && uAoBlend > 0.001) {
         vec2 uAo = sampleBlueR2(pixelPos, globalSampleIdx, 1);
-        float aoSample = traceAOSample(hitPos, geomNormal, shadingNormal, uAo);
+        float aoSample = traceAOSample(hitPos, geomNormal, shadingNormal, uAo, rayBias);
         aoFactor = mix(1.0, aoSample, uAoBlend);
       }
       radiance += throughput * directContrib * aoFactor;
@@ -542,7 +680,7 @@ vec3 tracePath(
 
     if (bounce == 0 && uAoBlend > 0.001 && uRenderMode == 0) {
       vec2 uAo = sampleBlueR2(pixelPos, globalSampleIdx, 3);
-      float aoSample = traceAOSample(hitPos, geomNormal, shadingNormal, uAo);
+      float aoSample = traceAOSample(hitPos, geomNormal, shadingNormal, uAo, rayBias);
       throughput *= mix(1.0, aoSample, uAoBlend * 0.5);
     }
 
@@ -552,7 +690,7 @@ vec3 tracePath(
       throughput /= p;
     }
 
-    rayOrigin = hitPos + geomNormal * 0.0015;
+    rayOrigin = hitPos + geomNormal * rayBias;
     rayDir = nextDir;
   }
 
