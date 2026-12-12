@@ -17,8 +17,13 @@ import {
   DDGIVolume,
 } from '../ddgi/DDGIVolume';
 import { RasterShadowMap } from './RasterShadowMap';
+import {
+  createDefaultLumenLiteConfig,
+  LumenLiteConfig,
+  LumenLiteVolume,
+} from '../lumen/LumenLiteVolume';
 
-export type WebGPUGIBackend = 'hybrid' | 'ddgi';
+export type WebGPUGIBackend = 'hybrid' | 'ddgi' | 'lumen';
 
 export type HybridViewMode =
   | 'final'
@@ -99,6 +104,7 @@ const OPENGL_TO_WEBGPU_Z = new THREE.Matrix4().set(
 export class WebGPUHybridRenderer {
   public giBackend: WebGPUGIBackend = 'hybrid';
   public readonly ddgiConfig: DDGIConfig = createDefaultDDGIConfig();
+  public readonly lumenConfig: LumenLiteConfig = createDefaultLumenLiteConfig();
   public readonly config: HybridConfig = {
     viewMode: 'final',
     enableShadow: true,
@@ -136,6 +142,7 @@ export class WebGPUHybridRenderer {
   private packedScene: WebGPUPackedScene | null = null;
   private atlasSampler!: GPUSampler;
   private ddgiVolume: DDGIVolume | null = null;
+  private lumenVolume: LumenLiteVolume | null = null;
   private rasterShadowMap: RasterShadowMap | null = null;
 
   // Bind group layouts (explicit so rgba32float uses 'unfilterable-float' cleanly everywhere)
@@ -279,6 +286,12 @@ export class WebGPUHybridRenderer {
         this.swapChainFormat,
         this.rtSceneBGL,
         this.ddgiConfig
+      );
+      this.lumenVolume = new LumenLiteVolume(
+        this.device,
+        this.swapChainFormat,
+        this.rtSceneBGL,
+        this.lumenConfig
       );
       this.rasterShadowMap = new RasterShadowMap(this.device);
 
@@ -499,12 +512,27 @@ export class WebGPUHybridRenderer {
       this.packedScene.focusBoundsMin,
       this.packedScene.focusBoundsMax
     );
+    const fMin = this.packedScene.focusBoundsMin;
+    const fMax = this.packedScene.focusBoundsMax;
+    const isCampusScale = Math.max(fMax[0] - fMin[0], fMax[2] - fMin[2]) > 40.0;
+    this.lumenVolume?.setSceneScale(isCampusScale);
     this.rasterShadowMap?.setSceneBounds(
       this.packedScene.focusBoundsMin,
       this.packedScene.focusBoundsMax
     );
 
     this.resetHistory(false);
+  }
+
+  public resetLumenHistory(): void {
+    this.lumenVolume?.resetHistory();
+  }
+
+  public getLumenStats(): { probes: number; octRes: number; tileSize: number; gridW: number; gridH: number } {
+    if (!this.lumenVolume) {
+      return { probes: 0, octRes: this.lumenConfig.octRes, tileSize: this.lumenConfig.tileSize, gridW: 0, gridH: 0 };
+    }
+    return this.lumenVolume.getStats();
   }
 
   public getLastRasterDrawCalls(): number {
@@ -532,6 +560,7 @@ export class WebGPUHybridRenderer {
       return;
     }
     this.needsHistoryReset = true;
+    this.lumenVolume?.resetHistory();
   }
 
   public getBuildTimeMs(): number | null {
@@ -1035,33 +1064,57 @@ export class WebGPUHybridRenderer {
 
     const viewMode = this.config.viewMode;
     const isDDGI = this.giBackend === 'ddgi' && this.ddgiVolume !== null;
+    const isLumen = this.giBackend === 'lumen' && this.lumenVolume !== null;
     const shadowModeInt = isDDGI
       ? this.ddgiConfig.shadowMode === 'rt'
         ? 1
         : this.ddgiConfig.shadowMode === 'raster'
           ? 2
           : 0
-      : this.config.enableShadow
-        ? 1
-        : 0;
-    const aoEnabled = isDDGI ? this.ddgiConfig.enableAO : this.config.enableAO;
+      : isLumen
+        ? this.lumenConfig.shadowMode === 'rt'
+          ? 1
+          : this.lumenConfig.shadowMode === 'raster'
+            ? 2
+            : 0
+        : this.config.enableShadow
+          ? 1
+          : 0;
+    const aoEnabled = isDDGI
+      ? this.ddgiConfig.enableAO
+      : isLumen
+        ? this.lumenConfig.enableAO
+        : this.config.enableAO;
     const specModeInt = isDDGI
       ? this.ddgiConfig.specularMode === 'rt'
         ? 1
         : this.ddgiConfig.specularMode === 'raster_env'
           ? 2
           : 0
-      : this.config.enableSpecular
-        ? 1
-        : 0;
+      : isLumen
+        ? this.lumenConfig.specularMode === 'rt'
+          ? 1
+          : this.lumenConfig.specularMode === 'raster_env'
+            ? 2
+            : 0
+        : this.config.enableSpecular
+          ? 1
+          : 0;
+
+    const needGI =
+      this.config.enableGI && (viewMode === 'final' || viewMode === 'rt_gi');
+    const lumenNeedsRasterShadow =
+      isLumen &&
+      (needGI || this.lumenConfig.showProbes) &&
+      (this.lumenConfig.shadowMode === 'raster' || this.lumenConfig.traceMode === 'ssrt_only');
 
     // =========================================================================
     // STAGE 0 (Optional): Hardware Rasterized Shadow Map Pass (Zero Ray Tracing)
     // =========================================================================
     if (
-      shadowModeInt === 2 &&
       this.rasterShadowMap &&
-      (viewMode === 'final' || viewMode === 'rt_shadow')
+      ((shadowModeInt === 2 && (viewMode === 'final' || viewMode === 'rt_shadow')) ||
+        lumenNeedsRasterShadow)
     ) {
       this.lastRasterDrawCalls += this.rasterShadowMap.render(
         encoder,
@@ -1128,8 +1181,6 @@ export class WebGPUHybridRenderer {
       shadowModeInt === 1 && (viewMode === 'final' || viewMode === 'rt_shadow');
     const needAO =
       aoEnabled && (viewMode === 'final' || viewMode === 'rt_ao');
-    const needGI =
-      this.config.enableGI && (viewMode === 'final' || viewMode === 'rt_gi');
     const needSpec =
       specModeInt === 1 && (viewMode === 'final' || viewMode === 'rt_specular');
 
@@ -1186,7 +1237,7 @@ export class WebGPUHybridRenderer {
       );
     }
 
-    if (needGI && !isDDGI) {
+    if (needGI && !isDDGI && !isLumen) {
       dispatchRT(
         this.rtGiPipeline,
         this.rtGiUniformBuf,
@@ -1209,6 +1260,29 @@ export class WebGPUHybridRenderer {
         this.fullWidth,
         this.fullHeight,
         lightMoving,
+        this.config.exposure
+      );
+    }
+
+    if (isLumen && (needGI || this.lumenConfig.showProbes) && this.rasterShadowMap) {
+      this.lastDispatchCount += this.lumenVolume!.execute(
+        encoder,
+        this.rtSceneBindGroup,
+        currGBuf.posDepthView,
+        currGBuf.normalRoughView,
+        currGBuf.albedoMatView,
+        prevGBuf.posDepthView,
+        prevGBuf.normalRoughView,
+        this.rasterShadowMap,
+        camera,
+        lightConfig,
+        this.currViewProj,
+        this.prevViewProj,
+        this.fullWidth,
+        this.fullHeight,
+        cameraMoved,
+        lightMoving,
+        lumenNeedsRasterShadow,
         this.config.exposure
       );
     }
@@ -1267,6 +1341,8 @@ export class WebGPUHybridRenderer {
     let finalGiView: GPUTextureView = this.giRawView;
     if (isDDGI) {
       finalGiView = this.ddgiVolume!.getOutputView() ?? this.giRawView;
+    } else if (isLumen) {
+      finalGiView = this.lumenVolume!.getOutputView() ?? this.giRawView;
     } else if (needGI) {
       if (this.config.enableSVGF) {
         finalGiView = this.runSVGFChannel(
@@ -1369,7 +1445,11 @@ export class WebGPUHybridRenderer {
 
     // params (offset 272 -> f32[68..71]): aoStrength, giIntensity, envIntensity, exposure
     cf32[68] = this.config.aoStrength;
-    cf32[69] = isDDGI ? this.ddgiConfig.giIntensity : this.config.giIntensity;
+    cf32[69] = isDDGI
+      ? this.ddgiConfig.giIntensity
+      : isLumen
+        ? this.lumenConfig.giIntensity
+        : this.config.giIntensity;
     cf32[70] = lightConfig.skyIntensity;
     cf32[71] = this.config.exposure;
 
@@ -1415,7 +1495,7 @@ export class WebGPUHybridRenderer {
     compPass.draw(3);
     compPass.end();
 
-    // STAGE 5: Optional 3D DDGI Debug Probe Spheres Overlay
+    // STAGE 5: Optional 3D DDGI Debug Probe Spheres / Lumen Screen Probe Overlay
     if (isDDGI && this.ddgiConfig.showProbes && viewMode !== 'gbuffer') {
       this.ddgiVolume!.renderDebugProbes(
         encoder,
@@ -1428,6 +1508,8 @@ export class WebGPUHybridRenderer {
         this.currViewProj,
         this.config.exposure
       );
+    } else if (isLumen && this.lumenConfig.showProbes && viewMode !== 'gbuffer') {
+      this.lumenVolume!.renderDebugOverlay(encoder, swapView);
     }
 
     this.device.queue.submit([encoder.finish()]);
@@ -1440,6 +1522,7 @@ export class WebGPUHybridRenderer {
 
   public dispose(): void {
     this.ddgiVolume?.dispose();
+    this.lumenVolume?.dispose();
     this.rasterShadowMap?.dispose();
     this.packedScene?.dispose();
     this.disposeSizeDependentResources();

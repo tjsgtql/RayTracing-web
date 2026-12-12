@@ -28,11 +28,16 @@ import {
   DDGIShadowMode,
   DDGISpecularMode,
 } from './renderers/ddgi/DDGIVolume';
+import {
+  LumenShadowMode,
+  LumenSpecularMode,
+  LumenTraceMode,
+} from './renderers/lumen/LumenLiteVolume';
 
-type ActivePipeline = 'raster' | 'pathtrace' | 'hybrid' | 'ddgi';
+type ActivePipeline = 'raster' | 'pathtrace' | 'hybrid' | 'ddgi' | 'lumen';
 
 function isWebGPUPipeline(p: ActivePipeline): boolean {
-  return p === 'hybrid' || p === 'ddgi';
+  return p === 'hybrid' || p === 'ddgi' || p === 'lumen';
 }
 
 function setVisible(target: GUI | Controller, visible: boolean): void {
@@ -92,11 +97,13 @@ class App {
   private ptControllers: Controller[] = [];
   private hybridControllers: Controller[] = [];
   private ddgiControllers: Controller[] = [];
+  private lumenControllers: Controller[] = [];
   private svgfControllers: Controller[] = [];
 
   private ptFolder!: GUI;
   private hybridFolder!: GUI;
   private ddgiFolder!: GUI;
+  private lumenFolder!: GUI;
   private svgfFolder!: GUI;
   private lightFolder!: GUI;
   private campusMatFolder!: GUI;
@@ -113,6 +120,8 @@ class App {
   private ddgiViewBiasCtrl!: Controller;
   private ddgiProbeModeCtrl!: Controller;
   private ddgiProbeRadiusCtrl!: Controller;
+  private lumenSsrtDistCtrl!: Controller;
+  private lumenSsrtStepsCtrl!: Controller;
   private svgfDetailCtrls: Controller[] = [];
   private svgfPtOnlyCtrls: Controller[] = [];
   private svgfSplitPosCtrl!: Controller;
@@ -126,6 +135,7 @@ class App {
   private btnModePT!: HTMLElement;
   private btnModeHybrid!: HTMLElement;
   private btnModeDDGI!: HTMLElement;
+  private btnModeLumen!: HTMLElement;
 
   constructor() {
     this.webglCanvas = document.getElementById('viewport') as HTMLCanvasElement;
@@ -256,6 +266,7 @@ class App {
       this.ptAoRadiusCtrl.min(0.5).max(25.0).step(0.5);
       this.ddgiNormalBiasCtrl.min(0.05).max(4.0).step(0.05);
       this.ddgiViewBiasCtrl.min(0.05).max(4.0).step(0.05);
+      this.lumenSsrtDistCtrl.min(10.0).max(200.0).step(5.0);
     } else {
       this.camera.fov = 50;
       this.camera.near = 0.1;
@@ -276,11 +287,13 @@ class App {
       this.ptAoRadiusCtrl.min(0.2).max(4.0).step(0.05);
       this.ddgiNormalBiasCtrl.min(0.01).max(0.8).step(0.01);
       this.ddgiViewBiasCtrl.min(0.01).max(0.8).step(0.01);
+      this.lumenSsrtDistCtrl.min(1.5).max(16.0).step(0.5);
     }
 
     this.camera.updateProjectionMatrix();
     this.hybridControllers.forEach((c) => c.updateDisplay());
     this.ddgiControllers.forEach((c) => c.updateDisplay());
+    this.lumenControllers.forEach((c) => c.updateDisplay());
     this.ptControllers.forEach((c) => c.updateDisplay());
   }
 
@@ -374,19 +387,25 @@ class App {
   private updateGuiVisibility(): void {
     const isHybrid = this.activePipeline === 'hybrid';
     const isDDGI = this.activePipeline === 'ddgi';
+    const isLumen = this.activePipeline === 'lumen';
     const isPT = this.activePipeline === 'pathtrace';
-    const isRayTraced = isHybrid || isDDGI || isPT;
+    const isRayTraced = isHybrid || isDDGI || isLumen || isPT;
     const dCfg = this.hybridRenderer.ddgiConfig;
+    const lCfg = this.hybridRenderer.lumenConfig;
     const ddgiUsesPixelRT =
       isDDGI &&
       (dCfg.shadowMode === 'rt' || dCfg.specularMode === 'rt' || dCfg.enableAO);
-    const needsSvgfPanel = isHybrid || isPT || ddgiUsesPixelRT;
+    const lumenUsesPixelRT =
+      isLumen &&
+      (lCfg.shadowMode === 'rt' || lCfg.specularMode === 'rt' || lCfg.enableAO);
+    const needsSvgfPanel = isHybrid || isPT || ddgiUsesPixelRT || lumenUsesPixelRT;
     const isSun = this.sceneManager.lightConfig.type === 'sun';
     const isCampus = this.sceneManager.activePreset === 'campus';
 
     // 1. Top-level pipeline folders: completely hide irrelevant pipelines
     setVisible(this.hybridFolder, isHybrid);
     setVisible(this.ddgiFolder, isDDGI);
+    setVisible(this.lumenFolder, isLumen);
     setVisible(this.svgfFolder, needsSvgfPanel);
     setVisible(this.ptFolder, isPT);
     setVisible(this.rebuildBvhCtrl, isRayTraced);
@@ -417,6 +436,11 @@ class App {
     setVisible(this.ddgiProbeModeCtrl, isDDGI && showProbes);
     setVisible(this.ddgiProbeRadiusCtrl, isDDGI && showProbes);
 
+    // 4c. Lumen-specific conditional controls
+    const ssrtUsed = isLumen && lCfg.traceMode !== 'bvh_only';
+    setVisible(this.lumenSsrtStepsCtrl, ssrtUsed);
+    setVisible(this.lumenSsrtDistCtrl, ssrtUsed);
+
     // 5. Light controls & scene actions (Sun vs Point)
     this.lightFolder.title(isSun ? '日光与天空 (Sun & Sky)' : '主光源 (Main Light)');
     this.sunLightCtrls.forEach((c) => setVisible(c, isSun));
@@ -445,6 +469,7 @@ class App {
       console.warn('WebGPU unavailable, staying on WebGL2 Path Tracing:', err);
       this.btnModeHybrid.setAttribute('title', err || 'WebGPU 不可用');
       this.btnModeDDGI.setAttribute('title', err || 'WebGPU 不可用');
+      this.btnModeLumen.setAttribute('title', err || 'WebGPU 不可用');
       this.setPipeline('pathtrace');
     }
   }
@@ -466,6 +491,7 @@ class App {
     ) {
       this.hybridRenderer.rebuildBVH(this.sceneManager.geometryRoot);
       this.ddgiControllers.forEach((c) => c.updateDisplay());
+      this.lumenControllers.forEach((c) => c.updateDisplay());
       this.webgpuBvhDirty = false;
     }
   }
@@ -482,6 +508,7 @@ class App {
     this.btnModePT.classList.toggle('active-pt', pipeline === 'pathtrace');
     this.btnModeHybrid.classList.toggle('active-hybrid', pipeline === 'hybrid');
     this.btnModeDDGI.classList.toggle('active-ddgi', pipeline === 'ddgi');
+    this.btnModeLumen.classList.toggle('active-lumen', pipeline === 'lumen');
 
     const isWebGPU = isWebGPUPipeline(pipeline);
     this.webgpuCanvas.style.display = isWebGPU ? 'block' : 'none';
@@ -498,6 +525,12 @@ class App {
       this.ensureActiveBVHUpToDate();
       this.hybridRenderer.resetHistory(false);
       this.ddgiControllers.forEach((c) => c.updateDisplay());
+    } else if (pipeline === 'lumen') {
+      this.hybridRenderer.giBackend = 'lumen';
+      this.lumenFolder.open();
+      this.ensureActiveBVHUpToDate();
+      this.hybridRenderer.resetHistory(false);
+      this.lumenControllers.forEach((c) => c.updateDisplay());
     } else if (pipeline === 'pathtrace') {
       this.ptFolder.open();
       this.svgfFolder.open();
@@ -834,6 +867,210 @@ class App {
     );
 
     // =========================================================================
+    // 1c. WebGPU Lumen Lite Screen-Space Probes Controls (shown only in Lumen mode)
+    // =========================================================================
+    this.lumenFolder = this.gui.addFolder('Lumen Lite 屏幕探针 (WebGPU)');
+    const lCfg = this.hybridRenderer.lumenConfig;
+
+    const lumenViews: Record<string, HybridViewMode> = {
+      '完整 Lumen Lite 合成 (Final)': 'final',
+      '仅 Lumen 间接光 (Lumen GI)': 'rt_gi',
+      '仅直接光阴影 (Shadow)': 'rt_shadow',
+      '仅镜面反射 (Specular)': 'rt_specular',
+      '仅光追 AO (RT AO)': 'rt_ao',
+      'G-Buffer 四分屏调试': 'gbuffer',
+    };
+
+    const lumenTraceModes: Record<string, LumenTraceMode> = {
+      '混合追踪 (SSRT 步进 + BVH 回退)': 'hybrid',
+      '纯屏幕空间 (Pure SSRT · 0 BVH)': 'ssrt_only',
+      '纯 BVH 追踪 (高精度)': 'bvh_only',
+    };
+
+    const lumenShadowModes: Record<string, LumenShadowMode> = {
+      '光栅 Shadow Map (零像素光追)': 'raster',
+      '光追软阴影 (RT Shadow)': 'rt',
+      '关闭阴影 (Off)': 'off',
+    };
+
+    const lumenSpecModes: Record<string, LumenSpecularMode> = {
+      '光栅天空+探针反射 (零像素光追)': 'raster_env',
+      '光追精确反射 (RT Specular)': 'rt',
+      '关闭反射 (Off)': 'off',
+    };
+
+    const lumenPresetState = { preset: 'raster_lumen' };
+
+    const syncLumenPresetLabel = () => {
+      if (
+        lCfg.shadowMode === 'raster' &&
+        lCfg.specularMode === 'raster_env' &&
+        !lCfg.enableAO &&
+        lCfg.traceMode === 'ssrt_only'
+      ) {
+        lumenPresetState.preset = 'pure_ssrt_lumen';
+      } else if (
+        lCfg.shadowMode === 'raster' &&
+        lCfg.specularMode === 'raster_env' &&
+        !lCfg.enableAO &&
+        lCfg.traceMode === 'hybrid'
+      ) {
+        lumenPresetState.preset = 'raster_lumen';
+      } else if (lCfg.shadowMode === 'rt' && lCfg.specularMode === 'rt' && lCfg.enableAO) {
+        lumenPresetState.preset = 'hybrid_lumen';
+      }
+      cLPreset.updateDisplay();
+    };
+
+    const cLPreset = this.lumenFolder
+      .add(lumenPresetState, 'preset', {
+        '纯光栅化 + Lumen Lite (SSRT+BVH)': 'raster_lumen',
+        '100% 纯光栅 Lumen (Pure SSRT · 0 BVH)': 'pure_ssrt_lumen',
+        '混合光追 + Lumen Lite (RT阴影/AO/反射)': 'hybrid_lumen',
+      })
+      .name('管线组合预设')
+      .onChange((val: string) => {
+        if (val === 'raster_lumen') {
+          lCfg.shadowMode = 'raster';
+          lCfg.specularMode = 'raster_env';
+          lCfg.enableAO = false;
+          lCfg.traceMode = 'hybrid';
+        } else if (val === 'pure_ssrt_lumen') {
+          lCfg.shadowMode = 'raster';
+          lCfg.specularMode = 'raster_env';
+          lCfg.enableAO = false;
+          lCfg.traceMode = 'ssrt_only';
+        } else {
+          lCfg.shadowMode = 'rt';
+          lCfg.specularMode = 'rt';
+          lCfg.enableAO = true;
+          lCfg.traceMode = 'hybrid';
+        }
+        this.lumenControllers.forEach((c) => c.updateDisplay());
+        this.updateGuiVisibility();
+        this.hybridRenderer.resetHistory(false);
+      });
+
+    const cLView = this.lumenFolder
+      .add(hCfg, 'viewMode', lumenViews)
+      .name('渲染视图')
+      .onChange(() => this.hybridRenderer.resetHistory(false));
+
+    const cLGiOn = this.lumenFolder
+      .add(hCfg, 'enableGI')
+      .name('开启 Lumen 全局光照')
+      .onChange(() => this.hybridRenderer.resetHistory(false));
+
+    const cLTraceMode = this.lumenFolder
+      .add(lCfg, 'traceMode', lumenTraceModes)
+      .name('探针追踪后端')
+      .onChange(() => {
+        syncLumenPresetLabel();
+        this.updateGuiVisibility();
+        this.hybridRenderer.resetLumenHistory();
+      });
+
+    const cLShadowMode = this.lumenFolder
+      .add(lCfg, 'shadowMode', lumenShadowModes)
+      .name('直接光阴影')
+      .onChange(() => {
+        syncLumenPresetLabel();
+        this.updateGuiVisibility();
+        this.hybridRenderer.resetHistory(false);
+      });
+
+    const cLSpecMode = this.lumenFolder
+      .add(lCfg, 'specularMode', lumenSpecModes)
+      .name('镜面反射')
+      .onChange(() => {
+        syncLumenPresetLabel();
+        this.updateGuiVisibility();
+        this.hybridRenderer.resetHistory(false);
+      });
+
+    const cLAo = this.lumenFolder
+      .add(lCfg, 'enableAO')
+      .name('开启 RT AO')
+      .onChange(() => {
+        syncLumenPresetLabel();
+        this.updateGuiVisibility();
+        this.hybridRenderer.resetHistory(false);
+      });
+
+    const cLTile = this.lumenFolder
+      .add(lCfg, 'tileSize', { '8px (高精细探针)': 8, '16px (标准推荐)': 16, '24px (极速低成本)': 24 })
+      .name('屏幕探针间距')
+      .onChange(() => this.hybridRenderer.resetLumenHistory());
+
+    const cLOct = this.lumenFolder
+      .add(lCfg, 'octRes', { '4×4 (16方向/探针 · 极速)': 4, '8×8 (64方向/探针 · 推荐)': 8 })
+      .name('探针八面体分辨率')
+      .onChange(() => this.hybridRenderer.resetLumenHistory());
+
+    this.lumenSsrtStepsCtrl = this.lumenFolder
+      .add(lCfg, 'ssrtSteps', 6, 24, 1)
+      .name('SSRT 屏幕步进数');
+
+    this.lumenSsrtDistCtrl = this.lumenFolder
+      .add(lCfg, 'ssrtMaxDist', 10.0, 200.0, 5.0)
+      .name('SSRT 最大距离 (m)');
+
+    const cLFilter = this.lumenFolder
+      .add(lCfg, 'enableSpatialFilter')
+      .name('3×3 空间探针共享滤波');
+
+    const cLMulti = this.lumenFolder
+      .add(lCfg, 'enableMultiBounce')
+      .name('屏幕缓存多反弹 GI')
+      .onChange(() => this.hybridRenderer.resetLumenHistory());
+
+    const cLTemp = this.lumenFolder
+      .add(lCfg, 'temporalAlpha', 0.04, 0.4, 0.01)
+      .name('时域混合速率 (Alpha)');
+
+    const cLGiInt = this.lumenFolder
+      .add(lCfg, 'giIntensity', 0.0, 2.5, 0.05)
+      .name('Lumen 间接光强度');
+
+    const cLShowProbes = this.lumenFolder
+      .add(lCfg, 'showProbes')
+      .name('显示屏幕探针 (Debug)');
+
+    const cLScale = this.lumenFolder
+      .add(hCfg, 'renderScale', 0.5, 1.0, 0.05)
+      .name('主渲染分辨率比例');
+
+    const cLExp = this.lumenFolder
+      .add(hCfg, 'exposure', 0.2, 3.0, 0.05)
+      .name('曝光 (Exposure)');
+
+    const lumenActions = {
+      resetLumen: () => this.hybridRenderer.resetLumenHistory(),
+    };
+    this.lumenFolder.add(lumenActions, 'resetLumen').name('重置 Lumen 时域缓存');
+
+    this.lumenControllers.push(
+      cLPreset,
+      cLView,
+      cLGiOn,
+      cLTraceMode,
+      cLShadowMode,
+      cLSpecMode,
+      cLAo,
+      cLTile,
+      cLOct,
+      this.lumenSsrtStepsCtrl,
+      this.lumenSsrtDistCtrl,
+      cLFilter,
+      cLMulti,
+      cLTemp,
+      cLGiInt,
+      cLShowProbes,
+      cLScale,
+      cLExp
+    );
+
+    // =========================================================================
     // 2. WebGL2 Path Tracing Controls (shown only in PathTrace mode)
     // =========================================================================
     this.ptFolder = this.gui.addFolder('路径追踪 (WebGL2 Path Trace)');
@@ -1147,6 +1384,7 @@ class App {
     this.btnModePT = document.getElementById('btn-mode-pathtrace')!;
     this.btnModeHybrid = document.getElementById('btn-mode-hybrid')!;
     this.btnModeDDGI = document.getElementById('btn-mode-ddgi')!;
+    this.btnModeLumen = document.getElementById('btn-mode-lumen')!;
     const btnTranslate = document.getElementById('btn-translate')!;
     const btnRotate = document.getElementById('btn-rotate')!;
     const btnScale = document.getElementById('btn-scale')!;
@@ -1171,6 +1409,7 @@ class App {
     this.btnModePT.addEventListener('click', () => this.setPipeline('pathtrace'));
     this.btnModeHybrid.addEventListener('click', () => this.setPipeline('hybrid'));
     this.btnModeDDGI.addEventListener('click', () => this.setPipeline('ddgi'));
+    this.btnModeLumen.addEventListener('click', () => this.setPipeline('lumen'));
 
     const setMode = (mode: 'translate' | 'rotate' | 'scale') => {
       this.transformControls.setMode(mode);
@@ -1365,7 +1604,9 @@ class App {
           ? `WebGPU 混合光追就绪 (${this.hybridRenderer.getAdapterName()}) | `
           : this.activePipeline === 'ddgi'
             ? `WebGPU DDGI 光照探针就绪 (${this.hybridRenderer.getAdapterName()}) | `
-            : '';
+            : this.activePipeline === 'lumen'
+              ? `WebGPU Lumen Lite 屏幕探针就绪 (${this.hybridRenderer.getAdapterName()}) | `
+              : '';
       const sceneHint =
         this.sceneManager.activePreset === 'campus'
           ? `室外园区 (1:1 真实比例${this.campusSizeLabel ? ` ${this.campusSizeLabel}` : ''}) | `
@@ -1427,15 +1668,35 @@ class App {
 
       const hRes = this.hybridRenderer.getActiveResolution();
       const isDDGI = this.activePipeline === 'ddgi';
+      const isLumen = this.activePipeline === 'lumen';
       const dCfgNow = this.hybridRenderer.ddgiConfig;
+      const lCfgNow = this.hybridRenderer.lumenConfig;
       const isPureRasterDDGI =
         isDDGI &&
         dCfgNow.shadowMode !== 'rt' &&
         dCfgNow.specularMode !== 'rt' &&
         !dCfgNow.enableAO;
-      const prefix = isDDGI ? (isPureRasterDDGI ? 'RASTER+DDGI' : 'RT+DDGI') : 'HYBRID';
+      const isPureRasterLumen =
+        isLumen &&
+        lCfgNow.shadowMode !== 'rt' &&
+        lCfgNow.specularMode !== 'rt' &&
+        !lCfgNow.enableAO;
+      const isPureSSRT = isPureRasterLumen && lCfgNow.traceMode === 'ssrt_only';
+
+      const prefix = isDDGI
+        ? isPureRasterDDGI
+          ? 'RASTER+DDGI'
+          : 'RT+DDGI'
+        : isLumen
+          ? isPureSSRT
+            ? 'LUMEN · SSRT'
+            : isPureRasterLumen
+              ? 'RASTER+LUMEN'
+              : 'RT+LUMEN'
+          : 'HYBRID';
+
       const hViewMap: Record<HybridViewMode, string> = {
-        final: isDDGI ? prefix : `${prefix} · FINAL`,
+        final: isDDGI || isLumen ? prefix : `${prefix} · FINAL`,
         rt_shadow: `${prefix} · SHADOW`,
         rt_ao: `${prefix} · AO`,
         rt_gi: `${prefix} · GI`,
@@ -1444,15 +1705,18 @@ class App {
       };
       const giScaleLabel = this.hybridRenderer.config.giScale < 0.99 ? '0.5x GI' : '1.0x GI';
       const ddgiStats = this.hybridRenderer.getDDGIStats();
+      const lumenStats = this.hybridRenderer.getLumenStats();
       const sampleLabel = isDDGI
         ? `${isPureRasterDDGI ? '0 RT · ' : ''}${ddgiStats.probes}p×${ddgiStats.raysPerProbe}r`
-        : this.hybridRenderer.config.enableSVGF
-          ? `SVGF · ${giScaleLabel}`
-          : `1 spp Raw`;
+        : isLumen
+          ? `${isPureSSRT ? '0 BVH · ' : ''}${lumenStats.probes}sp×${lumenStats.octRes}²`
+          : this.hybridRenderer.config.enableSVGF
+            ? `SVGF · ${giScaleLabel}`
+            : `1 spp Raw`;
 
       this.perfHud.update({
         mode: hViewMap[this.hybridRenderer.config.viewMode],
-        badgeStyle: isDDGI ? 'ddgi' : 'hybrid',
+        badgeStyle: isDDGI ? 'ddgi' : isLumen ? 'lumen' : 'hybrid',
         width: hRes.width,
         height: hRes.height,
         triangles: this.hybridRenderer.getTriangleCount(),

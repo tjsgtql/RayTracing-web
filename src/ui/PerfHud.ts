@@ -1,6 +1,6 @@
 export interface PerfStats {
   mode: string;
-  badgeStyle: 'raster' | 'pathtrace' | 'hybrid' | 'ddgi';
+  badgeStyle: 'raster' | 'pathtrace' | 'hybrid' | 'ddgi' | 'lumen';
   width: number;
   height: number;
   triangles: number;
@@ -85,6 +85,7 @@ export class PerfHud {
     this.badgeEl.classList.toggle('pathtrace', stats.badgeStyle === 'pathtrace');
     this.badgeEl.classList.toggle('hybrid', stats.badgeStyle === 'hybrid');
     this.badgeEl.classList.toggle('ddgi', stats.badgeStyle === 'ddgi');
+    this.badgeEl.classList.toggle('lumen', stats.badgeStyle === 'lumen');
   }
 
   private formatNumber(n: number): string {
