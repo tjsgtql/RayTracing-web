@@ -3,6 +3,7 @@ export interface PerfStats {
   badgeStyle: 'raster' | 'pathtrace' | 'hybrid' | 'ddgi' | 'lumen';
   width: number;
   height: number;
+  resText?: string;
   triangles: number;
   drawCalls: string | number;
   geometries: number;
@@ -66,7 +67,7 @@ export class PerfHud {
 
       this.fpsEl.textContent = `${this.currentFps.toFixed(1)}`;
       this.msEl.textContent = `${this.smoothFrameMs.toFixed(2)} ms`;
-      this.resEl.textContent = `${stats.width} × ${stats.height}`;
+      this.resEl.textContent = stats.resText ?? `${stats.width} × ${stats.height}`;
       this.trisEl.textContent = this.formatNumber(stats.triangles);
       this.callsEl.textContent = `${stats.drawCalls}`;
       this.geosEl.textContent = `${stats.geometries}`;

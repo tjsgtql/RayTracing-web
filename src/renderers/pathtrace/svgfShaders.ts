@@ -554,3 +554,181 @@ void main() {
   fragColor = vec4(finalRgb, 1.0);
 }
 `;
+
+export const webglFsrEasuFragmentShader = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uInputTex;
+uniform vec2 uInputRes;
+uniform vec2 uOutputRes;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+float easuLuma(vec3 c) {
+  return c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+}
+
+vec3 fetchClamped(ivec2 p, ivec2 maxC) {
+  return texelFetch(uInputTex, clamp(p, ivec2(0), maxC), 0).rgb;
+}
+
+void easuSet(
+  inout vec2 dir, inout float len, float w,
+  float lA, float lB, float lC, float lD, float lE
+) {
+  float dc = lD - lC;
+  float cb = lC - lB;
+  float lenX = max(abs(dc), abs(cb));
+  float invLenX = lenX > 1e-5 ? (1.0 / lenX) : 0.0;
+  float dirX = lD - lB;
+  dir.x += dirX * w;
+  float lx = clamp(abs(dirX) * invLenX, 0.0, 1.0);
+
+  float ec = lE - lC;
+  float ca = lC - lA;
+  float lenY = max(abs(ec), abs(ca));
+  float invLenY = lenY > 1e-5 ? (1.0 / lenY) : 0.0;
+  float dirY = lE - lA;
+  dir.y += dirY * w;
+  float ly = clamp(abs(dirY) * invLenY, 0.0, 1.0);
+
+  len += (lx * lx + ly * ly) * 0.5 * w;
+}
+
+void easuTap(
+  inout vec3 aC, inout float aW,
+  vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c
+) {
+  vec2 v = vec2(off.x * dir.x + off.y * dir.y, -off.x * dir.y + off.y * dir.x);
+  float d2 = min(dot(v * len2, v * len2), clp);
+  float wB = 0.4 * d2 - 1.0;
+  float wA = lob * d2 - 1.0;
+  wB *= wB;
+  wA *= wA;
+  wB = 1.5625 * wB - 0.5625;
+  float w = wB * wA;
+  aC += c * w;
+  aW += w;
+}
+
+void main() {
+  ivec2 inResI = ivec2(uInputRes);
+  ivec2 maxC = inResI - ivec2(1);
+
+  if (abs(uInputRes.x - uOutputRes.x) < 0.5 && abs(uInputRes.y - uOutputRes.y) < 0.5) {
+    fragColor = vec4(fetchClamped(ivec2(floor(gl_FragCoord.xy)), maxC), 1.0);
+    return;
+  }
+
+  vec2 pp = (floor(gl_FragCoord.xy) + 0.5) * (uInputRes / uOutputRes) - 0.5;
+  vec2 fp = floor(pp);
+  vec2 f = pp - fp;
+  ivec2 p = ivec2(fp);
+
+  vec3 b = fetchClamped(p + ivec2( 0, -1), maxC);
+  vec3 c = fetchClamped(p + ivec2( 1, -1), maxC);
+  vec3 e = fetchClamped(p + ivec2(-1,  0), maxC);
+  vec3 fC = fetchClamped(p + ivec2( 0,  0), maxC);
+  vec3 g = fetchClamped(p + ivec2( 1,  0), maxC);
+  vec3 h = fetchClamped(p + ivec2( 2,  0), maxC);
+  vec3 iC = fetchClamped(p + ivec2(-1,  1), maxC);
+  vec3 j = fetchClamped(p + ivec2( 0,  1), maxC);
+  vec3 k = fetchClamped(p + ivec2( 1,  1), maxC);
+  vec3 l = fetchClamped(p + ivec2( 2,  1), maxC);
+  vec3 n = fetchClamped(p + ivec2( 0,  2), maxC);
+  vec3 o = fetchClamped(p + ivec2( 1,  2), maxC);
+
+  float lb = easuLuma(b), lc = easuLuma(c);
+  float le = easuLuma(e), lf = easuLuma(fC), lg = easuLuma(g), lh = easuLuma(h);
+  float li = easuLuma(iC), lj = easuLuma(j), lk = easuLuma(k), ll = easuLuma(l);
+  float ln = easuLuma(n), lo = easuLuma(o);
+
+  vec2 dir = vec2(0.0);
+  float len = 0.0;
+  easuSet(dir, len, (1.0 - f.x) * (1.0 - f.y), lb, le, lf, lg, lj);
+  easuSet(dir, len, f.x * (1.0 - f.y),         lc, lf, lg, lh, lk);
+  easuSet(dir, len, (1.0 - f.x) * f.y,         lf, li, lj, lk, ln);
+  easuSet(dir, len, f.x * f.y,                 lg, lj, lk, ll, lo);
+
+  float dir2 = dot(dir, dir);
+  dir = dir2 < 1e-6 ? vec2(1.0, 0.0) : dir * inversesqrt(dir2);
+
+  len = len * 0.5;
+  len *= len;
+
+  float stretch = 1.0 / max(abs(dir.x), abs(dir.y));
+  vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+  float lob = 0.5 - 0.29 * len;
+  float clp = 1.0 / lob;
+
+  vec3 min4 = min(min(fC, g), min(j, k));
+  vec3 max4 = max(max(fC, g), max(j, k));
+
+  vec3 aC = vec3(0.0);
+  float aW = 0.0;
+  easuTap(aC, aW, vec2( 0.0, -1.0) - f, dir, len2, lob, clp, b);
+  easuTap(aC, aW, vec2( 1.0, -1.0) - f, dir, len2, lob, clp, c);
+  easuTap(aC, aW, vec2(-1.0,  0.0) - f, dir, len2, lob, clp, e);
+  easuTap(aC, aW, vec2( 0.0,  0.0) - f, dir, len2, lob, clp, fC);
+  easuTap(aC, aW, vec2( 1.0,  0.0) - f, dir, len2, lob, clp, g);
+  easuTap(aC, aW, vec2( 2.0,  0.0) - f, dir, len2, lob, clp, h);
+  easuTap(aC, aW, vec2(-1.0,  1.0) - f, dir, len2, lob, clp, iC);
+  easuTap(aC, aW, vec2( 0.0,  1.0) - f, dir, len2, lob, clp, j);
+  easuTap(aC, aW, vec2( 1.0,  1.0) - f, dir, len2, lob, clp, k);
+  easuTap(aC, aW, vec2( 2.0,  1.0) - f, dir, len2, lob, clp, l);
+  easuTap(aC, aW, vec2( 0.0,  2.0) - f, dir, len2, lob, clp, n);
+  easuTap(aC, aW, vec2( 1.0,  2.0) - f, dir, len2, lob, clp, o);
+
+  fragColor = vec4(clamp(aC / max(aW, 1e-5), min4, max4), 1.0);
+}
+`;
+
+export const webglFsrRcasFragmentShader = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uInputTex;
+uniform float uSharpness;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+float rcasLuma(vec3 c) {
+  return c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+}
+
+void main() {
+  ivec2 dims = textureSize(uInputTex, 0);
+  ivec2 maxC = dims - ivec2(1);
+  ivec2 p = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), maxC);
+
+  vec3 e = texelFetch(uInputTex, p, 0).rgb;
+  if (uSharpness < 0.01) {
+    fragColor = vec4(e, 1.0);
+    return;
+  }
+
+  vec3 b = texelFetch(uInputTex, clamp(p + ivec2( 0, -1), ivec2(0), maxC), 0).rgb;
+  vec3 d = texelFetch(uInputTex, clamp(p + ivec2(-1,  0), ivec2(0), maxC), 0).rgb;
+  vec3 f = texelFetch(uInputTex, clamp(p + ivec2( 1,  0), ivec2(0), maxC), 0).rgb;
+  vec3 h = texelFetch(uInputTex, clamp(p + ivec2( 0,  1), ivec2(0), maxC), 0).rgb;
+
+  float bL = rcasLuma(b), dL = rcasLuma(d), eL = rcasLuma(e), fL = rcasLuma(f), hL = rcasLuma(h);
+  float nz = 0.25 * (bL + dL + fL + hL) - eL;
+  float rangeL = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
+  nz = clamp(abs(nz) / max(rangeL, 1e-4), 0.0, 1.0);
+  nz = -0.5 * nz + 1.0;
+
+  vec3 mn4 = min(min(b, d), min(f, h));
+  vec3 mx4 = max(max(b, d), max(f, h));
+  vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1e-4));
+  vec3 hitMax = (vec3(1.0) - mx4) / min(4.0 * mn4 - vec3(4.0), vec3(-1e-4));
+  vec3 lobeRGB = max(-hitMin, hitMax);
+  float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0));
+
+  float w = lobe * clamp(uSharpness, 0.0, 1.0) * nz;
+  float rcpW = 1.0 / (4.0 * w + 1.0);
+  vec3 sharp = clamp((w * (b + d + f + h) + e) * rcpW, vec3(0.0), vec3(1.0));
+  fragColor = vec4(sharp, 1.0);
+}
+`;

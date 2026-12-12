@@ -513,7 +513,9 @@ fn fs_main(in : VSOut) -> @location(0) vec4<f32> {
     }
   }
 
-  let shadowAo = textureLoad(uShadowAoTex, coord, 0);
+  // Use Joint Bilateral Upsample for Shadow+AO too (zero-cost direct load at 1.0x,
+  // and edge-preserving bilateral upsample when Half-Res All-RT mode runs Shadow+AO at 0.5x!)
+  let shadowAo = sampleBilateral(uShadowAoTex, in.uv, coord, worldPos, N, linearDepth, matId);
   var rtShadow = 1.0;
   if (uComp.toggles.x == 1u) {
     rtShadow = clamp(shadowAo.r, 0.0, 1.0);

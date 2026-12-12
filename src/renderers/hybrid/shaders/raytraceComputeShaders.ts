@@ -537,7 +537,7 @@ fn mapToGBufferPixel(outPixel : vec2<u32>) -> vec2<i32> {
 }
 
 // ============================================================================
-// PASS 2A: Independent RT Soft Shadows Compute Shader (Full Res)
+// PASS 2A: Independent RT Soft Shadows Compute Shader (Full OR Half Res)
 // Writes: .r = shadow visibility [0..1]
 // ============================================================================
 @compute @workgroup_size(8, 8, 1)
@@ -545,10 +545,11 @@ fn traceShadows(@builtin(global_invocation_id) gid : vec3<u32>) {
   let outRes = uRT.fullRes_outRes.zw;
   if (gid.x >= outRes.x || gid.y >= outRes.y) { return; }
 
-  let gCoord = vec2<i32>(gid.xy);
+  let outCoord = vec2<i32>(gid.xy);
+  let gCoord = mapToGBufferPixel(gid.xy);
   let posDepth = textureLoad(uGPosDepth, gCoord, 0);
   if (posDepth.w <= 0.0) {
-    textureStore(uOutputTex, gCoord, vec4<f32>(1.0, 1.0, 0.0, 0.0));
+    textureStore(uOutputTex, outCoord, vec4<f32>(1.0, 1.0, 0.0, 0.0));
     return;
   }
 
@@ -564,11 +565,11 @@ fn traceShadows(@builtin(global_invocation_id) gid : vec3<u32>) {
     visSum += sampleMainLightShadow(worldPos, normal, u).x;
   }
   let vis = visSum / f32(spp);
-  textureStore(uOutputTex, gCoord, vec4<f32>(vis, 0.0, 0.0, 1.0));
+  textureStore(uOutputTex, outCoord, vec4<f32>(vis, 0.0, 0.0, 1.0));
 }
 
 // ============================================================================
-// PASS 2B: Independent RT Ambient Occlusion Compute Shader (Full Res)
+// PASS 2B: Independent RT Ambient Occlusion Compute Shader (Full OR Half Res)
 // Writes: .r = AO visibility [0..1]
 // ============================================================================
 @compute @workgroup_size(8, 8, 1)
@@ -576,10 +577,11 @@ fn traceAO(@builtin(global_invocation_id) gid : vec3<u32>) {
   let outRes = uRT.fullRes_outRes.zw;
   if (gid.x >= outRes.x || gid.y >= outRes.y) { return; }
 
-  let gCoord = vec2<i32>(gid.xy);
+  let outCoord = vec2<i32>(gid.xy);
+  let gCoord = mapToGBufferPixel(gid.xy);
   let posDepth = textureLoad(uGPosDepth, gCoord, 0);
   if (posDepth.w <= 0.0) {
-    textureStore(uOutputTex, gCoord, vec4<f32>(1.0, 1.0, 0.0, 0.0));
+    textureStore(uOutputTex, outCoord, vec4<f32>(1.0, 1.0, 0.0, 0.0));
     return;
   }
 
@@ -600,7 +602,7 @@ fn traceAO(@builtin(global_invocation_id) gid : vec3<u32>) {
     aoSum += select(1.0, 0.0, occluded);
   }
   let ao = aoSum / f32(spp);
-  textureStore(uOutputTex, gCoord, vec4<f32>(ao, 0.0, 0.0, 1.0));
+  textureStore(uOutputTex, outCoord, vec4<f32>(ao, 0.0, 0.0, 1.0));
 }
 
 // ============================================================================

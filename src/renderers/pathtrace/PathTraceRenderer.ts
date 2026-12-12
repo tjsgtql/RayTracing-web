@@ -10,6 +10,8 @@ import {
   svgfDisplayFragmentShader,
   svgfTemporalFragmentShader,
   svgfVarianceInitFragmentShader,
+  webglFsrEasuFragmentShader,
+  webglFsrRcasFragmentShader,
 } from './svgfShaders';
 
 export type PathTraceRenderMode =
@@ -52,6 +54,8 @@ export interface PathTraceConfig {
   splitCompare: boolean;
   splitPos: number;
   showVariance: boolean;
+  enableFsr1: boolean;
+  rcasSharpness: number;
 }
 
 export class PathTraceRenderer {
@@ -78,6 +82,8 @@ export class PathTraceRenderer {
     splitCompare: false,
     splitPos: 0.5,
     showVariance: false,
+    enableFsr1: false,
+    rcasSharpness: 0.55,
   };
 
   private renderer: THREE.WebGLRenderer;
@@ -89,12 +95,16 @@ export class PathTraceRenderer {
   private varianceScene: THREE.Scene;
   private atrousScene: THREE.Scene;
   private displayScene: THREE.Scene;
+  private easuScene: THREE.Scene;
+  private rcasScene: THREE.Scene;
 
   private traceMaterial: THREE.ShaderMaterial;
   private temporalMaterial: THREE.ShaderMaterial;
   private varianceMaterial: THREE.ShaderMaterial;
   private atrousMaterial: THREE.ShaderMaterial;
   private displayMaterial: THREE.ShaderMaterial;
+  private easuMaterial: THREE.ShaderMaterial;
+  private rcasMaterial: THREE.ShaderMaterial;
 
   // Ping-pong MRT render targets
   // gBufferTargets[i].textures = [rawIrradiance, normalDepth, albedoMatId]
@@ -103,6 +113,10 @@ export class PathTraceRenderer {
   private temporalTargets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
   // Single-attachment ping-pong buffers for Variance Init + Atrous passes
   private atrousTargets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
+  private ldrTarget: THREE.WebGLRenderTarget;
+  private easuTarget: THREE.WebGLRenderTarget;
+  private outWidth = 1;
+  private outHeight = 1;
 
   private pingPongIndex = 0;
   private lastDisplayColorTex: THREE.Texture;
@@ -158,6 +172,25 @@ export class PathTraceRenderer {
       this.createSingleTarget(2, 2, this.displayFilter),
       this.createSingleTarget(2, 2, this.displayFilter),
     ];
+
+    this.ldrTarget = new THREE.WebGLRenderTarget(2, 2, {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+    this.easuTarget = new THREE.WebGLRenderTarget(2, 2, {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
 
     this.lastDisplayColorTex = this.atrousTargets[0].texture;
 
@@ -305,6 +338,35 @@ export class PathTraceRenderer {
 
     this.displayScene = new THREE.Scene();
     this.displayScene.add(new THREE.Mesh(quadGeo, this.displayMaterial));
+
+    this.easuMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: webglFsrEasuFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uInputTex: { value: null },
+        uInputRes: { value: new THREE.Vector2(1, 1) },
+        uOutputRes: { value: new THREE.Vector2(1, 1) },
+      },
+    });
+    this.easuScene = new THREE.Scene();
+    this.easuScene.add(new THREE.Mesh(quadGeo, this.easuMaterial));
+
+    this.rcasMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: webglFsrRcasFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uInputTex: { value: null },
+        uSharpness: { value: 0.55 },
+      },
+    });
+    this.rcasScene = new THREE.Scene();
+    this.rcasScene.add(new THREE.Mesh(quadGeo, this.rcasMaterial));
   }
 
   private createMultiTarget(
@@ -408,6 +470,7 @@ export class PathTraceRenderer {
     this.temporalTargets[1].setSize(w, h);
     this.atrousTargets[0].setSize(w, h);
     this.atrousTargets[1].setSize(w, h);
+    this.ldrTarget.setSize(w, h);
     this.sampleCount = 0;
     this.needsHardReset = true;
   }
@@ -636,8 +699,34 @@ export class PathTraceRenderer {
     du.uSplitPos.value = this.config.splitPos;
     du.uShowVariance.value = this.config.showVariance && shouldDenoise;
 
-    this.renderer.setRenderTarget(null);
-    this.renderer.render(this.displayScene, this.quadCamera);
+    const drawW = Math.max(1, Math.floor(drawSize.x));
+    const drawH = Math.max(1, Math.floor(drawSize.y));
+    const useFsr1 = this.config.enableFsr1 && (this.rtWidth < drawW || this.config.rcasSharpness > 0.01);
+
+    if (useFsr1) {
+      if (this.outWidth !== drawW || this.outHeight !== drawH) {
+        this.outWidth = drawW;
+        this.outHeight = drawH;
+        this.easuTarget.setSize(drawW, drawH);
+      }
+
+      this.renderer.setRenderTarget(this.ldrTarget);
+      this.renderer.render(this.displayScene, this.quadCamera);
+
+      this.easuMaterial.uniforms.uInputTex.value = this.ldrTarget.texture;
+      this.easuMaterial.uniforms.uInputRes.value.set(this.rtWidth, this.rtHeight);
+      this.easuMaterial.uniforms.uOutputRes.value.set(drawW, drawH);
+      this.renderer.setRenderTarget(this.easuTarget);
+      this.renderer.render(this.easuScene, this.quadCamera);
+
+      this.rcasMaterial.uniforms.uInputTex.value = this.easuTarget.texture;
+      this.rcasMaterial.uniforms.uSharpness.value = this.config.rcasSharpness;
+      this.renderer.setRenderTarget(null);
+      this.renderer.render(this.rcasScene, this.quadCamera);
+    } else {
+      this.renderer.setRenderTarget(null);
+      this.renderer.render(this.displayScene, this.quadCamera);
+    }
   }
 
   public dispose(): void {
@@ -648,10 +737,14 @@ export class PathTraceRenderer {
     this.temporalTargets[1].dispose();
     this.atrousTargets[0].dispose();
     this.atrousTargets[1].dispose();
+    this.ldrTarget.dispose();
+    this.easuTarget.dispose();
     this.traceMaterial.dispose();
     this.temporalMaterial.dispose();
     this.varianceMaterial.dispose();
     this.atrousMaterial.dispose();
     this.displayMaterial.dispose();
+    this.easuMaterial.dispose();
+    this.rcasMaterial.dispose();
   }
 }

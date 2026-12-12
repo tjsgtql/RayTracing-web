@@ -20,6 +20,7 @@ import {
 } from './renderers/pathtrace/PathTraceRenderer';
 import {
   HybridViewMode,
+  UpscaleMode,
   WebGPUHybridRenderer,
 } from './renderers/hybrid/WebGPUHybridRenderer';
 import {
@@ -87,6 +88,12 @@ class App {
     adaptiveConverge: true,
   };
 
+  private upscaleUi = {
+    webgpuMode: 'none' as UpscaleMode,
+    qualityPreset: 'native',
+    rcasSharpness: 0.55,
+  };
+
   private campusViewState = {
     cameraPreset: CAMPUS_CAMERA_PRESETS[0].id,
   };
@@ -104,6 +111,7 @@ class App {
   private hybridFolder!: GUI;
   private ddgiFolder!: GUI;
   private lumenFolder!: GUI;
+  private upscaleFolder!: GUI;
   private svgfFolder!: GUI;
   private lightFolder!: GUI;
   private campusMatFolder!: GUI;
@@ -111,6 +119,11 @@ class App {
   // Context-dependent controllers toggled by mode, scene, or parent checkboxes
   private ptMoveScaleCtrl!: Controller;
   private ptAoRadiusCtrl!: Controller;
+  private upscaleWebGpuModeCtrl!: Controller;
+  private upscalePtFsrCtrl!: Controller;
+  private upscalePresetCtrl!: Controller;
+  private upscaleSharpnessCtrl!: Controller;
+  private hybridRenderScaleCtrl!: Controller;
   private hybridGiScaleCtrl!: Controller;
   private hybridGiBouncesCtrl!: Controller;
   private hybridGiIntensityCtrl!: Controller;
@@ -355,6 +368,18 @@ class App {
     }
   }
 
+  private syncUpscalePresetLabel(): void {
+    const scale = isWebGPUPipeline(this.activePipeline)
+      ? this.hybridRenderer.config.renderScale
+      : this.pathTraceRenderer.config.renderScale;
+    if (scale >= 0.95) this.upscaleUi.qualityPreset = 'native';
+    else if (scale >= 0.63) this.upscaleUi.qualityPreset = 'quality';
+    else if (scale >= 0.54) this.upscaleUi.qualityPreset = 'balanced';
+    else if (scale >= 0.45) this.upscaleUi.qualityPreset = 'performance';
+    else this.upscaleUi.qualityPreset = 'ultra_perf';
+    this.upscalePresetCtrl?.updateDisplay();
+  }
+
   private syncSharedSvgfToRenderers(resetHistory: boolean): void {
     const s = this.sharedSvgf;
     const pt = this.pathTraceRenderer.config;
@@ -406,9 +431,20 @@ class App {
     setVisible(this.hybridFolder, isHybrid);
     setVisible(this.ddgiFolder, isDDGI);
     setVisible(this.lumenFolder, isLumen);
+    setVisible(this.upscaleFolder, isRayTraced);
     setVisible(this.svgfFolder, needsSvgfPanel);
     setVisible(this.ptFolder, isPT);
     setVisible(this.rebuildBvhCtrl, isRayTraced);
+
+    const isWebGPU = isHybrid || isDDGI || isLumen;
+    const isHalfResAllRT = isWebGPU && this.hybridRenderer.config.upscaleMode === 'half_res_rt';
+    const webgpuUsesSharp = isWebGPU && this.hybridRenderer.config.upscaleMode !== 'none';
+    const ptUsesFsr = isPT && this.pathTraceRenderer.config.enableFsr1;
+    setVisible(this.upscaleWebGpuModeCtrl, isWebGPU);
+    setVisible(this.upscalePtFsrCtrl, isPT);
+    setVisible(this.upscalePresetCtrl, isRayTraced && !isHalfResAllRT);
+    setVisible(this.upscaleSharpnessCtrl, webgpuUsesSharp || ptUsesFsr);
+    setVisible(this.hybridRenderScaleCtrl, isHybrid && !isHalfResAllRT);
 
     // 2. Shared SVGF denoiser child controls (used by PT, Hybrid, and DDGI's optional Shadow/AO/Spec)
     const svgfOn = this.sharedSvgf.enableSVGF;
@@ -425,7 +461,7 @@ class App {
     // 4. Hybrid-specific conditional controls (hide GI/AO sub-sliders when toggled off)
     const hCfg = this.hybridRenderer.config;
     const giOrSpecOn = hCfg.enableGI || hCfg.enableSpecular;
-    setVisible(this.hybridGiScaleCtrl, isHybrid && giOrSpecOn);
+    setVisible(this.hybridGiScaleCtrl, isHybrid && giOrSpecOn && !isHalfResAllRT);
     setVisible(this.hybridGiBouncesCtrl, isHybrid && hCfg.enableGI);
     setVisible(this.hybridGiIntensityCtrl, isHybrid && hCfg.enableGI);
     setVisible(this.hybridAoRadiusCtrl, isHybrid && hCfg.enableAO);
@@ -539,6 +575,7 @@ class App {
     }
 
     this.hybridControllers.forEach((c) => c.updateDisplay());
+    this.syncUpscalePresetLabel();
     this.updateGuiVisibility();
     this.updateSelectionLabel();
   }
@@ -624,9 +661,13 @@ class App {
         this.hybridRenderer.resetHistory(false);
       });
 
-    const cHScale = this.hybridFolder
-      .add(hCfg, 'renderScale', 0.5, 1.0, 0.05)
-      .name('主渲染分辨率比例');
+    this.hybridRenderScaleCtrl = this.hybridFolder
+      .add(hCfg, 'renderScale', 0.4, 1.0, 0.01)
+      .name('主渲染分辨率比例')
+      .onChange(() => {
+        this.syncUpscalePresetLabel();
+        this.hybridRenderer.resetHistory(false);
+      });
 
     this.hybridGiScaleCtrl = this.hybridFolder
       .add(hCfg, 'giScale', { '半分辨率 0.5x (双边上采样)': 0.5, '全分辨率 1.0x': 1.0 })
@@ -661,7 +702,7 @@ class App {
       cHAo,
       cHGi,
       cHSpec,
-      cHScale,
+      this.hybridRenderScaleCtrl,
       this.hybridGiScaleCtrl,
       this.hybridGiBouncesCtrl,
       this.hybridGiIntensityCtrl,
@@ -1175,6 +1216,90 @@ class App {
     );
 
     // =========================================================================
+    // 2b. Unified Upscaling & Low-Res Comparison Panel (TSR / FSR 1.0 / Half-Res All-RT)
+    // =========================================================================
+    this.upscaleFolder = this.gui.addFolder('超分辨率对比 (Upscaling)');
+
+    const webgpuUpscaleModes: Record<string, UpscaleMode> = {
+      '原生 / 双线性对照 (Bilinear)': 'none',
+      '方案1 · TSR 时间超分 (类DLSS/FSR2)': 'tsr',
+      '方案2 · FSR 1.0 空间超分 (EASU+RCAS)': 'fsr1',
+      '方案3 · 全分GBuf + 半分全套光追 (0.5x RT)': 'half_res_rt',
+    };
+
+    const qualityPresets: Record<string, string> = {
+      '原生 Native (100%)': 'native',
+      '质量 Quality (67% · 类DLSS质量)': 'quality',
+      '平衡 Balanced (58% · 类DLSS平衡)': 'balanced',
+      '性能 Performance (50% · 1/4像素)': 'performance',
+      '超性能 Ultra Perf (40%)': 'ultra_perf',
+    };
+
+    const presetToScale: Record<string, number> = {
+      native: 1.0,
+      quality: 0.67,
+      balanced: 0.58,
+      performance: 0.5,
+      ultra_perf: 0.4,
+    };
+
+    this.upscaleWebGpuModeCtrl = this.upscaleFolder
+      .add(this.upscaleUi, 'webgpuMode', webgpuUpscaleModes)
+      .name('超分 / 低分方案')
+      .onChange((mode: UpscaleMode) => {
+        hCfg.upscaleMode = mode;
+        if ((mode === 'tsr' || mode === 'fsr1') && hCfg.renderScale >= 0.99) {
+          hCfg.renderScale = 0.67;
+          this.upscaleUi.qualityPreset = 'quality';
+          this.upscalePresetCtrl.updateDisplay();
+          this.hybridControllers.forEach((c) => c.updateDisplay());
+        }
+        this.hybridRenderer.resetHistory(false);
+        this.updateGuiVisibility();
+      });
+
+    this.upscalePtFsrCtrl = this.upscaleFolder
+      .add(ptCfg, 'enableFsr1')
+      .name('开启 FSR 1.0 超分 (EASU+RCAS)')
+      .onChange((enabled: boolean) => {
+        if (enabled && ptCfg.renderScale >= 0.99) {
+          ptCfg.renderScale = 0.67;
+          this.upscaleUi.qualityPreset = 'quality';
+          this.upscalePresetCtrl.updateDisplay();
+          this.ptControllers.forEach((c) => c.updateDisplay());
+        }
+        this.pathTraceRenderer.resetAccumulation(false);
+        this.updateGuiVisibility();
+      });
+
+    this.upscalePresetCtrl = this.upscaleFolder
+      .add(this.upscaleUi, 'qualityPreset', qualityPresets)
+      .name('渲染倍率档位')
+      .onChange((preset: string) => {
+        const scale = presetToScale[preset] ?? 1.0;
+        if (isWebGPUPipeline(this.activePipeline)) {
+          hCfg.renderScale = scale;
+          this.hybridControllers.forEach((c) => c.updateDisplay());
+          this.lumenControllers.forEach((c) => c.updateDisplay());
+          this.hybridRenderer.resetHistory(false);
+        } else if (this.activePipeline === 'pathtrace') {
+          ptCfg.renderScale = scale;
+          this.ptControllers.forEach((c) => c.updateDisplay());
+          this.pathTraceRenderer.resetAccumulation(false);
+        }
+      });
+
+    this.upscaleSharpnessCtrl = this.upscaleFolder
+      .add(this.upscaleUi, 'rcasSharpness', 0.0, 1.0, 0.05)
+      .name('RCAS 锐化强度')
+      .onChange((val: number) => {
+        hCfg.rcasSharpness = val;
+        ptCfg.rcasSharpness = val;
+      });
+
+    this.upscaleFolder.open();
+
+    // =========================================================================
     // 3. Unified SVGF Real-Time Denoiser Panel (shared by Hybrid & PathTrace, hidden in Raster)
     // =========================================================================
     this.svgfFolder = this.gui.addFolder('SVGF 实时降噪 (Denoiser)');
@@ -1667,6 +1792,25 @@ class App {
       }
 
       const hRes = this.hybridRenderer.getActiveResolution();
+      const upMode = this.hybridRenderer.config.upscaleMode;
+      const isScaledOut =
+        hRes.width !== hRes.outputWidth || hRes.height !== hRes.outputHeight;
+      const resText =
+        upMode === 'half_res_rt'
+          ? `${hRes.width}×${hRes.height} (RT ${hRes.shadowAoWidth}×${hRes.shadowAoHeight})`
+          : isScaledOut
+            ? `${hRes.width}×${hRes.height} → ${hRes.outputWidth}×${hRes.outputHeight}`
+            : `${hRes.width} × ${hRes.height}`;
+      const upTag =
+        upMode === 'tsr'
+          ? `TSR ${Math.round(this.hybridRenderer.config.renderScale * 100)}%`
+          : upMode === 'fsr1'
+            ? `FSR1 ${Math.round(this.hybridRenderer.config.renderScale * 100)}%`
+            : upMode === 'half_res_rt'
+              ? '0.5x All-RT'
+              : isScaledOut
+                ? `Bilinear ${Math.round(this.hybridRenderer.config.renderScale * 100)}%`
+                : null;
       const isDDGI = this.activePipeline === 'ddgi';
       const isLumen = this.activePipeline === 'lumen';
       const dCfgNow = this.hybridRenderer.ddgiConfig;
@@ -1706,19 +1850,23 @@ class App {
       const giScaleLabel = this.hybridRenderer.config.giScale < 0.99 ? '0.5x GI' : '1.0x GI';
       const ddgiStats = this.hybridRenderer.getDDGIStats();
       const lumenStats = this.hybridRenderer.getLumenStats();
-      const sampleLabel = isDDGI
+      const baseSampleLabel = isDDGI
         ? `${isPureRasterDDGI ? '0 RT · ' : ''}${ddgiStats.probes}p×${ddgiStats.raysPerProbe}r`
         : isLumen
           ? `${isPureSSRT ? '0 BVH · ' : ''}${lumenStats.probes}sp×${lumenStats.octRes}²`
           : this.hybridRenderer.config.enableSVGF
-            ? `SVGF · ${giScaleLabel}`
+            ? `SVGF · ${upMode === 'half_res_rt' ? '0.5x RT' : giScaleLabel}`
             : `1 spp Raw`;
+      const sampleLabel = upTag && upMode !== 'half_res_rt'
+        ? `${upTag} · ${baseSampleLabel}`
+        : baseSampleLabel;
 
       this.perfHud.update({
         mode: hViewMap[this.hybridRenderer.config.viewMode],
         badgeStyle: isDDGI ? 'ddgi' : isLumen ? 'lumen' : 'hybrid',
         width: hRes.width,
         height: hRes.height,
+        resText,
         triangles: this.hybridRenderer.getTriangleCount(),
         drawCalls: `${this.hybridRenderer.getLastRasterDrawCalls()} + ${this.hybridRenderer.getLastDispatchCount()} CS`,
         geometries: 1,
@@ -1751,13 +1899,19 @@ class App {
 
     if (usePathTrace) {
       const ptRes = this.pathTraceRenderer.getActiveResolution();
+      const ptScaled =
+        ptRes.width !== Math.floor(drawSize.x) || ptRes.height !== Math.floor(drawSize.y);
+      const ptResText = ptScaled
+        ? `${ptRes.width}×${ptRes.height} → ${Math.floor(drawSize.x)}×${Math.floor(drawSize.y)}`
+        : `${ptRes.width} × ${ptRes.height}`;
+      const ptFsrPrefix = this.pathTraceRenderer.config.enableFsr1 ? 'FSR1 · ' : '';
       const prefix = this.pathTraceRenderer.config.enableSVGF ? 'SVGF' : 'PT';
       const modeLabelMap: Record<PathTraceRenderMode, string> = {
-        full: `${prefix} · FULL`,
-        rt_shadow: `${prefix} · SHADOW`,
-        rt_ao: `${prefix} · AO`,
-        rt_gi: `${prefix} · GI`,
-        direct_only: `${prefix} · DIRECT`,
+        full: `${ptFsrPrefix}${prefix} · FULL`,
+        rt_shadow: `${ptFsrPrefix}${prefix} · SHADOW`,
+        rt_ao: `${ptFsrPrefix}${prefix} · AO`,
+        rt_gi: `${ptFsrPrefix}${prefix} · GI`,
+        direct_only: `${ptFsrPrefix}${prefix} · DIRECT`,
         albedo_normal: 'PT · DEBUG',
       };
       this.perfHud.update({
@@ -1765,6 +1919,7 @@ class App {
         badgeStyle: 'pathtrace',
         width: ptRes.width,
         height: ptRes.height,
+        resText: ptResText,
         triangles: this.pathTraceRenderer.getTriangleCount(),
         drawCalls: info.render.calls,
         geometries: info.memory.geometries,

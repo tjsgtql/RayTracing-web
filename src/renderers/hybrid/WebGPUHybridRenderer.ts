@@ -12,6 +12,11 @@ import {
 } from './shaders/svgfComputeShaders';
 import { hybridCompositeWGSL } from './shaders/compositeShader';
 import {
+  fsrEasuComputeWGSL,
+  presentRcasWGSL,
+  tsrResolveComputeWGSL,
+} from './shaders/upscaleShaders';
+import {
   createDefaultDDGIConfig,
   DDGIConfig,
   DDGIVolume,
@@ -24,6 +29,8 @@ import {
 } from '../lumen/LumenLiteVolume';
 
 export type WebGPUGIBackend = 'hybrid' | 'ddgi' | 'lumen';
+
+export type UpscaleMode = 'none' | 'tsr' | 'fsr1' | 'half_res_rt';
 
 export type HybridViewMode =
   | 'final'
@@ -49,6 +56,8 @@ export interface HybridConfig {
   enableGI: boolean;
   enableSpecular: boolean;
   enableSVGF: boolean;
+  upscaleMode: UpscaleMode;
+  rcasSharpness: number;
   renderScale: number;
   giScale: number; // 0.5 (half-res + bilateral upsample) or 1.0 (full-res)
   shadowSpp: number;
@@ -101,6 +110,18 @@ const OPENGL_TO_WEBGPU_Z = new THREE.Matrix4().set(
   0, 0, 0, 1
 );
 
+function halton(index: number, base: number): number {
+  let result = 0;
+  let f = 1 / base;
+  let i = index;
+  while (i > 0) {
+    result += f * (i % base);
+    i = Math.floor(i / base);
+    f /= base;
+  }
+  return result;
+}
+
 export class WebGPUHybridRenderer {
   public giBackend: WebGPUGIBackend = 'hybrid';
   public readonly ddgiConfig: DDGIConfig = createDefaultDDGIConfig();
@@ -112,6 +133,8 @@ export class WebGPUHybridRenderer {
     enableGI: true,
     enableSpecular: true,
     enableSVGF: true,
+    upscaleMode: 'none',
+    rcasSharpness: 0.55,
     renderScale: 1.0,
     giScale: 0.5,
     shadowSpp: 2,
@@ -141,6 +164,7 @@ export class WebGPUHybridRenderer {
 
   private packedScene: WebGPUPackedScene | null = null;
   private atlasSampler!: GPUSampler;
+  private linearClampSampler!: GPUSampler;
   private ddgiVolume: DDGIVolume | null = null;
   private lumenVolume: LumenLiteVolume | null = null;
   private rasterShadowMap: RasterShadowMap | null = null;
@@ -152,6 +176,9 @@ export class WebGPUHybridRenderer {
   private svgfTemporalBGL!: GPUBindGroupLayout;
   private svgfSpatialBGL!: GPUBindGroupLayout;
   private compositeBGL!: GPUBindGroupLayout;
+  private fsrEasuBGL!: GPUBindGroupLayout;
+  private tsrResolveBGL!: GPUBindGroupLayout;
+  private presentRcasBGL!: GPUBindGroupLayout;
 
   // Pipelines
   private gbufPipeline!: GPURenderPipeline;
@@ -163,6 +190,9 @@ export class WebGPUHybridRenderer {
   private svgfVariancePipeline!: GPUComputePipeline;
   private svgfAtrousPipeline!: GPUComputePipeline;
   private compositePipeline!: GPURenderPipeline;
+  private fsrEasuPipeline!: GPUComputePipeline;
+  private tsrResolvePipeline!: GPUComputePipeline;
+  private presentRcasPipeline!: GPURenderPipeline;
 
   // Scene-dependent BindGroups
   private gbufBindGroup: GPUBindGroup | null = null;
@@ -175,15 +205,30 @@ export class WebGPUHybridRenderer {
   private rtGiUniformBuf!: GPUBuffer;
   private rtSpecUniformBuf!: GPUBuffer;
   private compositeUniformBuf!: GPUBuffer;
+  private fsrEasuUniformBuf!: GPUBuffer;
+  private tsrUniformBuf!: GPUBuffer;
+  private presentUniformBuf!: GPUBuffer;
 
   // Render target textures
+  private outputWidth = 0;
+  private outputHeight = 0;
   private fullWidth = 0;
   private fullHeight = 0;
+  private shadowAoWidth = 0;
+  private shadowAoHeight = 0;
   private giWidth = 0;
   private giHeight = 0;
   private depthTexture: GPUTexture | null = null;
   private depthView: GPUTextureView | null = null;
   private gBuffers: [GBufferSet, GBufferSet] | null = null;
+  private compositeTex: GPUTexture | null = null;
+  private compositeView: GPUTextureView | null = null;
+  private easuOutTex: GPUTexture | null = null;
+  private easuOutView: GPUTextureView | null = null;
+  private tsrHistoryTex: [GPUTexture, GPUTexture] | null = null;
+  private tsrHistoryViews: [GPUTextureView, GPUTextureView] | null = null;
+  private tsrPingPong = 0;
+  private needsTsrReset = true;
 
   private shadowRawTex: GPUTexture | null = null;
   private shadowRawView: GPUTextureView | null = null;
@@ -209,8 +254,13 @@ export class WebGPUHybridRenderer {
   private lastCameraWorld = new THREE.Matrix4();
   private lastCameraProj = new THREE.Matrix4();
   private prevViewProj = new THREE.Matrix4();
+  private prevUnjitteredViewProj = new THREE.Matrix4();
   private currViewProj = new THREE.Matrix4();
+  private currUnjitteredViewProj = new THREE.Matrix4();
+  private jitteredProjGL = new THREE.Matrix4();
+  private jitteredInvProjGL = new THREE.Matrix4();
   private webgpuProj = new THREE.Matrix4();
+  private webgpuUnjitteredProj = new THREE.Matrix4();
   private viewMatrix = new THREE.Matrix4();
   private lightColorLinear = new THREE.Color();
 
@@ -278,6 +328,12 @@ export class WebGPUHybridRenderer {
         addressModeU: 'repeat',
         addressModeV: 'repeat',
       });
+      this.linearClampSampler = this.device.createSampler({
+        magFilter: 'linear',
+        minFilter: 'linear',
+        addressModeU: 'clamp-to-edge',
+        addressModeV: 'clamp-to-edge',
+      });
 
       this.createUniformBuffers();
       this.createPipelines();
@@ -312,6 +368,9 @@ export class WebGPUHybridRenderer {
     this.rtGiUniformBuf = this.device.createBuffer({ size: 112, usage: uUsage });
     this.rtSpecUniformBuf = this.device.createBuffer({ size: 112, usage: uUsage });
     this.compositeUniformBuf = this.device.createBuffer({ size: 304, usage: uUsage });
+    this.fsrEasuUniformBuf = this.device.createBuffer({ size: 16, usage: uUsage });
+    this.tsrUniformBuf = this.device.createBuffer({ size: 224, usage: uUsage });
+    this.presentUniformBuf = this.device.createBuffer({ size: 16, usage: uUsage });
   }
 
   private createPipelines(): void {
@@ -473,6 +532,57 @@ export class WebGPUHybridRenderer {
       fragment: {
         module: compMod,
         entryPoint: 'fs_main',
+        targets: [{ format: 'rgba16float' }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+
+    // 5A-1. FSR 1.0 EASU Compute Pipeline
+    this.fsrEasuBGL = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+      ],
+    });
+    const easuMod = dev.createShaderModule({ code: fsrEasuComputeWGSL });
+    this.fsrEasuPipeline = dev.createComputePipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.fsrEasuBGL] }),
+      compute: { module: easuMod, entryPoint: 'fsrEasu' },
+    });
+
+    // 5A-2. TSR Temporal Super Resolution Compute Pipeline
+    this.tsrResolveBGL = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+      ],
+    });
+    const tsrMod = dev.createShaderModule({ code: tsrResolveComputeWGSL });
+    this.tsrResolvePipeline = dev.createComputePipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.tsrResolveBGL] }),
+      compute: { module: tsrMod, entryPoint: 'tsrResolve' },
+    });
+
+    // 5B. RCAS Sharpening + Final Presentation Render Pipeline
+    this.presentRcasBGL = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ],
+    });
+    const presMod = dev.createShaderModule({ code: presentRcasWGSL });
+    this.presentRcasPipeline = dev.createRenderPipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.presentRcasBGL] }),
+      vertex: { module: presMod, entryPoint: 'vs_main' },
+      fragment: {
+        module: presMod,
+        entryPoint: 'fs_main',
         targets: [{ format: this.swapChainFormat }],
       },
       primitive: { topology: 'triangle-list' },
@@ -560,6 +670,7 @@ export class WebGPUHybridRenderer {
       return;
     }
     this.needsHistoryReset = true;
+    this.needsTsrReset = true;
     this.lumenVolume?.resetHistory();
   }
 
@@ -571,8 +682,26 @@ export class WebGPUHybridRenderer {
     return this.packedScene ? this.packedScene.triangleCount : 0;
   }
 
-  public getActiveResolution(): { width: number; height: number } {
-    return { width: this.fullWidth, height: this.fullHeight };
+  public getActiveResolution(): {
+    width: number;
+    height: number;
+    outputWidth: number;
+    outputHeight: number;
+    shadowAoWidth: number;
+    shadowAoHeight: number;
+    giWidth: number;
+    giHeight: number;
+  } {
+    return {
+      width: this.fullWidth,
+      height: this.fullHeight,
+      outputWidth: this.outputWidth,
+      outputHeight: this.outputHeight,
+      shadowAoWidth: this.shadowAoWidth,
+      shadowAoHeight: this.shadowAoHeight,
+      giWidth: this.giWidth,
+      giHeight: this.giHeight,
+    };
   }
 
   public getLastDispatchCount(): number {
@@ -654,14 +783,25 @@ export class WebGPUHybridRenderer {
       this.canvas.height = ch;
     }
 
-    const fw = Math.max(2, Math.floor(cw * this.config.renderScale));
-    const fh = Math.max(2, Math.floor(ch * this.config.renderScale));
-    const gw = Math.max(2, Math.floor(fw * this.config.giScale));
-    const gh = Math.max(2, Math.floor(fh * this.config.giScale));
+    const isHalfResAllRT = this.config.upscaleMode === 'half_res_rt';
+    const effectiveMainScale = isHalfResAllRT ? 1.0 : this.config.renderScale;
+    const effectiveShadowAoScale = isHalfResAllRT ? 0.5 : 1.0;
+    const effectiveGiScale = isHalfResAllRT ? 0.5 : this.config.giScale;
+
+    const fw = Math.max(2, Math.floor(cw * effectiveMainScale));
+    const fh = Math.max(2, Math.floor(ch * effectiveMainScale));
+    const sw = Math.max(2, Math.floor(fw * effectiveShadowAoScale));
+    const sh = Math.max(2, Math.floor(fh * effectiveShadowAoScale));
+    const gw = Math.max(2, Math.floor(fw * effectiveGiScale));
+    const gh = Math.max(2, Math.floor(fh * effectiveGiScale));
 
     if (
+      cw === this.outputWidth &&
+      ch === this.outputHeight &&
       fw === this.fullWidth &&
       fh === this.fullHeight &&
+      sw === this.shadowAoWidth &&
+      sh === this.shadowAoHeight &&
       gw === this.giWidth &&
       gh === this.giHeight
     ) {
@@ -670,8 +810,12 @@ export class WebGPUHybridRenderer {
 
     this.disposeSizeDependentResources();
 
+    this.outputWidth = cw;
+    this.outputHeight = ch;
     this.fullWidth = fw;
     this.fullHeight = fh;
+    this.shadowAoWidth = sw;
+    this.shadowAoHeight = sh;
     this.giWidth = gw;
     this.giHeight = gh;
 
@@ -687,17 +831,45 @@ export class WebGPUHybridRenderer {
       this.createGBufferSet(fw, fh),
     ];
 
+    this.compositeTex = this.device.createTexture({
+      size: [fw, fh],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.compositeView = this.compositeTex.createView();
+
     const storageUsage =
       GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
+
+    this.easuOutTex = this.device.createTexture({
+      size: [cw, ch],
+      format: 'rgba16float',
+      usage: storageUsage,
+    });
+    this.easuOutView = this.easuOutTex.createView();
+
+    const tsr0 = this.device.createTexture({
+      size: [cw, ch],
+      format: 'rgba16float',
+      usage: storageUsage,
+    });
+    const tsr1 = this.device.createTexture({
+      size: [cw, ch],
+      format: 'rgba16float',
+      usage: storageUsage,
+    });
+    this.tsrHistoryTex = [tsr0, tsr1];
+    this.tsrHistoryViews = [tsr0.createView(), tsr1.createView()];
+
     this.shadowRawTex = this.device.createTexture({
-      size: [fw, fh],
+      size: [sw, sh],
       format: 'rgba16float',
       usage: storageUsage,
     });
     this.shadowRawView = this.shadowRawTex.createView();
 
     this.aoRawTex = this.device.createTexture({
-      size: [fw, fh],
+      size: [sw, sh],
       format: 'rgba16float',
       usage: storageUsage,
     });
@@ -717,11 +889,12 @@ export class WebGPUHybridRenderer {
     });
     this.specRawView = this.specRawTex.createView();
 
-    this.shadowAoSvgf = this.createSVGFChannel(fw, fh);
+    this.shadowAoSvgf = this.createSVGFChannel(sw, sh);
     this.giSvgf = this.createSVGFChannel(gw, gh);
     this.specSvgf = this.createSVGFChannel(gw, gh);
 
     this.needsHistoryReset = true;
+    this.needsTsrReset = true;
   }
 
   private disposeSizeDependentResources(): void {
@@ -733,6 +906,21 @@ export class WebGPUHybridRenderer {
       this.gBuffers[0].dispose();
       this.gBuffers[1].dispose();
       this.gBuffers = null;
+    }
+
+    this.compositeTex?.destroy();
+    this.compositeTex = null;
+    this.compositeView = null;
+
+    this.easuOutTex?.destroy();
+    this.easuOutTex = null;
+    this.easuOutView = null;
+
+    if (this.tsrHistoryTex) {
+      this.tsrHistoryTex[0].destroy();
+      this.tsrHistoryTex[1].destroy();
+      this.tsrHistoryTex = null;
+      this.tsrHistoryViews = null;
     }
 
     this.shadowRawTex?.destroy();
@@ -1020,6 +1208,9 @@ export class WebGPUHybridRenderer {
     if (
       !this.gBuffers ||
       !this.depthView ||
+      !this.compositeView ||
+      !this.easuOutView ||
+      !this.tsrHistoryViews ||
       !this.shadowRawView ||
       !this.aoRawView ||
       !this.giRawView ||
@@ -1042,16 +1233,34 @@ export class WebGPUHybridRenderer {
 
     const lightMoving = forceLightMoving || performance.now() < this.lightDirtyUntil;
 
-    // Build WebGPU clip-space ViewProjection matrix (Z in [0, 1])
+    this.frameCounter++;
+    const viewMode = this.config.viewMode;
+    const useTSR = this.config.upscaleMode === 'tsr' && viewMode !== 'gbuffer';
+
+    let jitterLowX = 0;
+    let jitterLowY = 0;
+    this.jitteredProjGL.copy(camera.projectionMatrix);
+    if (useTSR) {
+      const hIdx = (this.frameCounter % 16) + 1;
+      jitterLowX = halton(hIdx, 2) - 0.5;
+      jitterLowY = halton(hIdx, 3) - 0.5;
+      this.jitteredProjGL.elements[8] += (jitterLowX * 2.0) / this.fullWidth;
+      this.jitteredProjGL.elements[9] += (-jitterLowY * 2.0) / this.fullHeight;
+    }
+    this.jitteredInvProjGL.copy(this.jitteredProjGL).invert();
+
     this.viewMatrix.copy(camera.matrixWorld).invert();
-    this.webgpuProj.multiplyMatrices(OPENGL_TO_WEBGPU_Z, camera.projectionMatrix);
+    this.webgpuProj.multiplyMatrices(OPENGL_TO_WEBGPU_Z, this.jitteredProjGL);
     this.currViewProj.multiplyMatrices(this.webgpuProj, this.viewMatrix);
+
+    this.webgpuUnjitteredProj.multiplyMatrices(OPENGL_TO_WEBGPU_Z, camera.projectionMatrix);
+    this.currUnjitteredViewProj.multiplyMatrices(this.webgpuUnjitteredProj, this.viewMatrix);
 
     if (this.needsHistoryReset) {
       this.prevViewProj.copy(this.currViewProj);
+      this.prevUnjitteredViewProj.copy(this.currUnjitteredViewProj);
     }
 
-    this.frameCounter++;
     this.lastDispatchCount = 0;
     this.lastRasterDrawCalls = 1;
 
@@ -1061,8 +1270,6 @@ export class WebGPUHybridRenderer {
     const prevGBuf = this.gBuffers[prevIdx];
 
     const encoder = this.device.createCommandEncoder();
-
-    const viewMode = this.config.viewMode;
     const isDDGI = this.giBackend === 'ddgi' && this.ddgiVolume !== null;
     const isLumen = this.giBackend === 'lumen' && this.lumenVolume !== null;
     const shadowModeInt = isDDGI
@@ -1172,8 +1379,8 @@ export class WebGPUHybridRenderer {
     // =========================================================================
     // STAGE 2: Independent Ray Tracing / DDGI Compute Passes
     // =========================================================================
-    const fullWgX = Math.ceil(this.fullWidth / 8);
-    const fullWgY = Math.ceil(this.fullHeight / 8);
+    const shadowAoWgX = Math.ceil(this.shadowAoWidth / 8);
+    const shadowAoWgY = Math.ceil(this.shadowAoHeight / 8);
     const giWgX = Math.ceil(this.giWidth / 8);
     const giWgY = Math.ceil(this.giHeight / 8);
 
@@ -1218,10 +1425,10 @@ export class WebGPUHybridRenderer {
         this.rtShadowPipeline,
         this.rtShadowUniformBuf,
         this.shadowRawView,
-        this.fullWidth,
-        this.fullHeight,
-        fullWgX,
-        fullWgY
+        this.shadowAoWidth,
+        this.shadowAoHeight,
+        shadowAoWgX,
+        shadowAoWgY
       );
     }
 
@@ -1230,10 +1437,10 @@ export class WebGPUHybridRenderer {
         this.rtAoPipeline,
         this.rtAoUniformBuf,
         this.aoRawView,
-        this.fullWidth,
-        this.fullHeight,
-        fullWgX,
-        fullWgY
+        this.shadowAoWidth,
+        this.shadowAoHeight,
+        shadowAoWgX,
+        shadowAoWgY
       );
     }
 
@@ -1302,6 +1509,7 @@ export class WebGPUHybridRenderer {
     // =========================================================================
     // STAGE 3: SVGF Spatiotemporal Denoising Compute Passes
     // =========================================================================
+    const svgfReproject = cameraMoved || useTSR;
     let finalShadowAoView: GPUTextureView = this.shadowAoSvgf.temporalColorVarViews[currIdx];
     if (needShadow || needAO) {
       if (this.config.enableSVGF) {
@@ -1314,13 +1522,12 @@ export class WebGPUHybridRenderer {
           prevGBuf,
           currIdx,
           prevIdx,
-          1, // dualScalar mode: .r = shadow, .g = ao
-          cameraMoved,
+          1,
+          svgfReproject,
           lightMoving,
           Math.min(this.config.atrousIterations, 4)
         );
       } else {
-        // Still pack Shadow (.r) + AO (.g) in single-frame passthrough via temporal reset
         finalShadowAoView = this.runSVGFChannel(
           encoder,
           this.shadowAoSvgf,
@@ -1354,8 +1561,8 @@ export class WebGPUHybridRenderer {
           prevGBuf,
           currIdx,
           prevIdx,
-          0, // rgb diffuse GI mode
-          cameraMoved,
+          0,
+          svgfReproject,
           lightMoving,
           this.config.atrousIterations,
           this.config.phiColor * 1.25
@@ -1377,8 +1584,8 @@ export class WebGPUHybridRenderer {
           prevGBuf,
           currIdx,
           prevIdx,
-          2, // specular mode (roughness-aware tightening)
-          cameraMoved,
+          2,
+          svgfReproject,
           lightMoving,
           Math.min(this.config.atrousIterations, 3),
           this.config.phiColor * 0.8
@@ -1389,14 +1596,14 @@ export class WebGPUHybridRenderer {
     }
 
     // =========================================================================
-    // STAGE 4: PBR Hybrid Composite & ACES Display Render Pass
+    // STAGE 4: PBR Hybrid Composite Render Pass -> compositeTex (rgba16float)
     // =========================================================================
     const compAb = new ArrayBuffer(304);
     const cf32 = new Float32Array(compAb);
     const cu32 = new Uint32Array(compAb);
 
     cf32.set(camera.matrixWorld.elements, 0);
-    cf32.set(camera.projectionMatrixInverse.elements, 16);
+    cf32.set(this.jitteredInvProjGL.elements, 16);
     if (this.rasterShadowMap) {
       cf32.set(this.rasterShadowMap.state.dirViewProj.elements, 32);
     }
@@ -1479,11 +1686,10 @@ export class WebGPUHybridRenderer {
       ],
     });
 
-    const swapView = this.context.getCurrentTexture().createView();
     const compPass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: swapView,
+          view: this.compositeView,
           clearValue: { r: 0.04, g: 0.05, b: 0.07, a: 1.0 },
           loadOp: 'clear',
           storeOp: 'store',
@@ -1495,7 +1701,121 @@ export class WebGPUHybridRenderer {
     compPass.draw(3);
     compPass.end();
 
-    // STAGE 5: Optional 3D DDGI Debug Probe Spheres / Lumen Screen Probe Overlay
+    // =========================================================================
+    // STAGE 5: Real-Time Super Resolution (TSR / FSR 1.0 EASU) + RCAS Present
+    // =========================================================================
+    let presentSourceView: GPUTextureView = this.compositeView;
+    let enableRcas = false;
+    const outWgX = Math.ceil(this.outputWidth / 8);
+    const outWgY = Math.ceil(this.outputHeight / 8);
+
+    if (useTSR) {
+      const tsrPrevIdx = this.tsrPingPong;
+      const tsrCurrIdx = 1 - this.tsrPingPong;
+
+      const tsrAb = new ArrayBuffer(224);
+      const tf32 = new Float32Array(tsrAb);
+      const tu32 = new Uint32Array(tsrAb);
+      tf32.set(this.prevUnjitteredViewProj.elements, 0);
+      tf32.set(camera.projectionMatrixInverse.elements, 16);
+      tf32.set(camera.matrixWorld.elements, 32);
+      tu32[48] = this.fullWidth;
+      tu32[49] = this.fullHeight;
+      tu32[50] = this.outputWidth;
+      tu32[51] = this.outputHeight;
+      tf32[52] = jitterLowX;
+      tf32[53] = jitterLowY;
+      tf32[54] = this.needsTsrReset || this.needsHistoryReset ? 1.0 : 0.0;
+      tf32[55] = cameraMoved ? 1.0 : 0.0;
+      this.device.queue.writeBuffer(this.tsrUniformBuf, 0, tsrAb);
+
+      const tsrBG = this.device.createBindGroup({
+        layout: this.tsrResolveBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.tsrUniformBuf } },
+          { binding: 1, resource: this.compositeView },
+          { binding: 2, resource: currGBuf.posDepthView },
+          { binding: 3, resource: this.tsrHistoryViews[tsrPrevIdx] },
+          { binding: 4, resource: this.linearClampSampler },
+          { binding: 5, resource: this.tsrHistoryViews[tsrCurrIdx] },
+        ],
+      });
+      const tsrPass = encoder.beginComputePass();
+      tsrPass.setPipeline(this.tsrResolvePipeline);
+      tsrPass.setBindGroup(0, tsrBG);
+      tsrPass.dispatchWorkgroups(outWgX, outWgY);
+      tsrPass.end();
+      this.lastDispatchCount++;
+
+      this.tsrPingPong = tsrCurrIdx;
+      this.needsTsrReset = false;
+      presentSourceView = this.tsrHistoryViews[tsrCurrIdx];
+      enableRcas = this.config.rcasSharpness > 0.01;
+    } else if (this.config.upscaleMode === 'fsr1' && viewMode !== 'gbuffer') {
+      const easuU = new Uint32Array([
+        this.fullWidth,
+        this.fullHeight,
+        this.outputWidth,
+        this.outputHeight,
+      ]);
+      this.device.queue.writeBuffer(this.fsrEasuUniformBuf, 0, easuU);
+
+      const easuBG = this.device.createBindGroup({
+        layout: this.fsrEasuBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.fsrEasuUniformBuf } },
+          { binding: 1, resource: this.compositeView },
+          { binding: 2, resource: this.easuOutView },
+        ],
+      });
+      const easuPass = encoder.beginComputePass();
+      easuPass.setPipeline(this.fsrEasuPipeline);
+      easuPass.setBindGroup(0, easuBG);
+      easuPass.dispatchWorkgroups(outWgX, outWgY);
+      easuPass.end();
+      this.lastDispatchCount++;
+
+      presentSourceView = this.easuOutView;
+      enableRcas = this.config.rcasSharpness > 0.01;
+    } else if (this.config.upscaleMode === 'half_res_rt' && viewMode !== 'gbuffer') {
+      presentSourceView = this.compositeView;
+      enableRcas = this.config.rcasSharpness > 0.01;
+    }
+
+    const presU = new Float32Array([
+      enableRcas ? 1.0 : 0.0,
+      this.config.rcasSharpness,
+      0.0,
+      0.5,
+    ]);
+    this.device.queue.writeBuffer(this.presentUniformBuf, 0, presU);
+
+    const presBG = this.device.createBindGroup({
+      layout: this.presentRcasBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.presentUniformBuf } },
+        { binding: 1, resource: presentSourceView },
+        { binding: 2, resource: this.linearClampSampler },
+      ],
+    });
+
+    const swapView = this.context.getCurrentTexture().createView();
+    const presPass = encoder.beginRenderPass({
+      colorAttachments: [
+        {
+          view: swapView,
+          clearValue: { r: 0.04, g: 0.05, b: 0.07, a: 1.0 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+    });
+    presPass.setPipeline(this.presentRcasPipeline);
+    presPass.setBindGroup(0, presBG);
+    presPass.draw(3);
+    presPass.end();
+
+    // STAGE 6: Optional 3D DDGI Debug Probe Spheres / Lumen Screen Probe Overlay
     if (isDDGI && this.ddgiConfig.showProbes && viewMode !== 'gbuffer') {
       this.ddgiVolume!.renderDebugProbes(
         encoder,
@@ -1514,8 +1834,8 @@ export class WebGPUHybridRenderer {
 
     this.device.queue.submit([encoder.finish()]);
 
-    // Save state for next frame's Temporal Reprojection
     this.prevViewProj.copy(this.currViewProj);
+    this.prevUnjitteredViewProj.copy(this.currUnjitteredViewProj);
     this.pingPongIndex = currIdx;
     this.needsHistoryReset = false;
   }
@@ -1532,5 +1852,8 @@ export class WebGPUHybridRenderer {
     this.rtGiUniformBuf?.destroy();
     this.rtSpecUniformBuf?.destroy();
     this.compositeUniformBuf?.destroy();
+    this.fsrEasuUniformBuf?.destroy();
+    this.tsrUniformBuf?.destroy();
+    this.presentUniformBuf?.destroy();
   }
 }
