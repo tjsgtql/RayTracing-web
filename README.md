@@ -26,3 +26,11 @@ Gemini Neon High 周额度消耗 6% （pro）
 Gemini Neon High 周额度消耗 10% （pro）
 总token：10.13M
 预估费用：5.74＄
+
+## 阶段四
+
+修复降噪异常
+
+Gemini Neon High 周额度消耗 13% （pro）
+总token：15M
+预估费用：7.19＄
