@@ -13,7 +13,11 @@ import {
 import { hybridCompositeWGSL } from './shaders/compositeShader';
 import {
   fsrEasuComputeWGSL,
+  fxaaComputeWGSL,
   presentRcasWGSL,
+  smaaBlendWeightWGSL,
+  smaaEdgeDetectWGSL,
+  smaaNeighborBlendWGSL,
   tsrResolveComputeWGSL,
 } from './shaders/upscaleShaders';
 import {
@@ -31,6 +35,8 @@ import {
 export type WebGPUGIBackend = 'hybrid' | 'ddgi' | 'lumen';
 
 export type UpscaleMode = 'none' | 'tsr' | 'fsr1' | 'half_res_rt';
+
+export type AAMode = 'none' | 'fxaa' | 'smaa' | 'taa' | 'taa_smaa';
 
 export type HybridViewMode =
   | 'final'
@@ -57,6 +63,8 @@ export interface HybridConfig {
   enableSpecular: boolean;
   enableSVGF: boolean;
   upscaleMode: UpscaleMode;
+  aaMode: AAMode;
+  specularAA: boolean;
   rcasSharpness: number;
   renderScale: number;
   giScale: number; // 0.5 (half-res + bilateral upsample) or 1.0 (full-res)
@@ -134,7 +142,9 @@ export class WebGPUHybridRenderer {
     enableSpecular: true,
     enableSVGF: true,
     upscaleMode: 'none',
-    rcasSharpness: 0.55,
+    aaMode: 'taa',
+    specularAA: true,
+    rcasSharpness: 0.35,
     renderScale: 1.0,
     giScale: 0.5,
     shadowSpp: 2,
@@ -178,6 +188,10 @@ export class WebGPUHybridRenderer {
   private compositeBGL!: GPUBindGroupLayout;
   private fsrEasuBGL!: GPUBindGroupLayout;
   private tsrResolveBGL!: GPUBindGroupLayout;
+  private fxaaBGL!: GPUBindGroupLayout;
+  private smaaEdgeBGL!: GPUBindGroupLayout;
+  private smaaWeightBGL!: GPUBindGroupLayout;
+  private smaaBlendBGL!: GPUBindGroupLayout;
   private presentRcasBGL!: GPUBindGroupLayout;
 
   // Pipelines
@@ -192,6 +206,10 @@ export class WebGPUHybridRenderer {
   private compositePipeline!: GPURenderPipeline;
   private fsrEasuPipeline!: GPUComputePipeline;
   private tsrResolvePipeline!: GPUComputePipeline;
+  private fxaaPipeline!: GPUComputePipeline;
+  private smaaEdgePipeline!: GPUComputePipeline;
+  private smaaWeightPipeline!: GPUComputePipeline;
+  private smaaBlendPipeline!: GPUComputePipeline;
   private presentRcasPipeline!: GPURenderPipeline;
 
   // Scene-dependent BindGroups
@@ -227,7 +245,22 @@ export class WebGPUHybridRenderer {
   private easuOutView: GPUTextureView | null = null;
   private tsrHistoryTex: [GPUTexture, GPUTexture] | null = null;
   private tsrHistoryViews: [GPUTextureView, GPUTextureView] | null = null;
+  private lowTaaHistoryTex: [GPUTexture, GPUTexture] | null = null;
+  private lowTaaHistoryViews: [GPUTextureView, GPUTextureView] | null = null;
+  private aaOutTex: GPUTexture | null = null;
+  private aaOutView: GPUTextureView | null = null;
+  private smaaEdgesTex: GPUTexture | null = null;
+  private smaaEdgesView: GPUTextureView | null = null;
+  private smaaWeightsTex: GPUTexture | null = null;
+  private smaaWeightsView: GPUTextureView | null = null;
+  private lowAaOutTex: GPUTexture | null = null;
+  private lowAaOutView: GPUTextureView | null = null;
+  private lowSmaaEdgesTex: GPUTexture | null = null;
+  private lowSmaaEdgesView: GPUTextureView | null = null;
+  private lowSmaaWeightsTex: GPUTexture | null = null;
+  private lowSmaaWeightsView: GPUTextureView | null = null;
   private tsrPingPong = 0;
+  private lowTaaPingPong = 0;
   private needsTsrReset = true;
 
   private shadowRawTex: GPUTexture | null = null;
@@ -568,6 +601,59 @@ export class WebGPUHybridRenderer {
       compute: { module: tsrMod, entryPoint: 'tsrResolve' },
     });
 
+    // 5C. FXAA 3.11 High Quality Compute Pipeline
+    this.fxaaBGL = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+      ],
+    });
+    const fxaaMod = dev.createShaderModule({ code: fxaaComputeWGSL });
+    this.fxaaPipeline = dev.createComputePipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.fxaaBGL] }),
+      compute: { module: fxaaMod, entryPoint: 'fxaaMain' },
+    });
+
+    // 5D. SMAA 1x (3-Pass Compute Pipeline)
+    this.smaaEdgeBGL = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+      ],
+    });
+    const smaaEdgeMod = dev.createShaderModule({ code: smaaEdgeDetectWGSL });
+    this.smaaEdgePipeline = dev.createComputePipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.smaaEdgeBGL] }),
+      compute: { module: smaaEdgeMod, entryPoint: 'smaaEdgeDetect' },
+    });
+
+    this.smaaWeightBGL = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+      ],
+    });
+    const smaaWeightMod = dev.createShaderModule({ code: smaaBlendWeightWGSL });
+    this.smaaWeightPipeline = dev.createComputePipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.smaaWeightBGL] }),
+      compute: { module: smaaWeightMod, entryPoint: 'smaaBlendWeight' },
+    });
+
+    this.smaaBlendBGL = dev.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, sampler: { type: 'filtering' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
+      ],
+    });
+    const smaaBlendMod = dev.createShaderModule({ code: smaaNeighborBlendWGSL });
+    this.smaaBlendPipeline = dev.createComputePipeline({
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [this.smaaBlendBGL] }),
+      compute: { module: smaaBlendMod, entryPoint: 'smaaNeighborBlend' },
+    });
+
     // 5B. RCAS Sharpening + Final Presentation Render Pipeline
     this.presentRcasBGL = dev.createBindGroupLayout({
       entries: [
@@ -861,6 +947,33 @@ export class WebGPUHybridRenderer {
     this.tsrHistoryTex = [tsr0, tsr1];
     this.tsrHistoryViews = [tsr0.createView(), tsr1.createView()];
 
+    const lowTaa0 = this.device.createTexture({
+      size: [fw, fh],
+      format: 'rgba16float',
+      usage: storageUsage,
+    });
+    const lowTaa1 = this.device.createTexture({
+      size: [fw, fh],
+      format: 'rgba16float',
+      usage: storageUsage,
+    });
+    this.lowTaaHistoryTex = [lowTaa0, lowTaa1];
+    this.lowTaaHistoryViews = [lowTaa0.createView(), lowTaa1.createView()];
+
+    this.aaOutTex = this.device.createTexture({ size: [cw, ch], format: 'rgba16float', usage: storageUsage });
+    this.aaOutView = this.aaOutTex.createView();
+    this.smaaEdgesTex = this.device.createTexture({ size: [cw, ch], format: 'rgba16float', usage: storageUsage });
+    this.smaaEdgesView = this.smaaEdgesTex.createView();
+    this.smaaWeightsTex = this.device.createTexture({ size: [cw, ch], format: 'rgba16float', usage: storageUsage });
+    this.smaaWeightsView = this.smaaWeightsTex.createView();
+
+    this.lowAaOutTex = this.device.createTexture({ size: [fw, fh], format: 'rgba16float', usage: storageUsage });
+    this.lowAaOutView = this.lowAaOutTex.createView();
+    this.lowSmaaEdgesTex = this.device.createTexture({ size: [fw, fh], format: 'rgba16float', usage: storageUsage });
+    this.lowSmaaEdgesView = this.lowSmaaEdgesTex.createView();
+    this.lowSmaaWeightsTex = this.device.createTexture({ size: [fw, fh], format: 'rgba16float', usage: storageUsage });
+    this.lowSmaaWeightsView = this.lowSmaaWeightsTex.createView();
+
     this.shadowRawTex = this.device.createTexture({
       size: [sw, sh],
       format: 'rgba16float',
@@ -922,6 +1035,30 @@ export class WebGPUHybridRenderer {
       this.tsrHistoryTex = null;
       this.tsrHistoryViews = null;
     }
+    if (this.lowTaaHistoryTex) {
+      this.lowTaaHistoryTex[0].destroy();
+      this.lowTaaHistoryTex[1].destroy();
+      this.lowTaaHistoryTex = null;
+      this.lowTaaHistoryViews = null;
+    }
+    this.aaOutTex?.destroy();
+    this.smaaEdgesTex?.destroy();
+    this.smaaWeightsTex?.destroy();
+    this.lowAaOutTex?.destroy();
+    this.lowSmaaEdgesTex?.destroy();
+    this.lowSmaaWeightsTex?.destroy();
+    this.aaOutTex = null;
+    this.aaOutView = null;
+    this.smaaEdgesTex = null;
+    this.smaaEdgesView = null;
+    this.smaaWeightsTex = null;
+    this.smaaWeightsView = null;
+    this.lowAaOutTex = null;
+    this.lowAaOutView = null;
+    this.lowSmaaEdgesTex = null;
+    this.lowSmaaEdgesView = null;
+    this.lowSmaaWeightsTex = null;
+    this.lowSmaaWeightsView = null;
 
     this.shadowRawTex?.destroy();
     this.aoRawTex?.destroy();
@@ -1193,6 +1330,137 @@ export class WebGPUHybridRenderer {
     return channel.atrousViews[readIdx];
   }
 
+  private runFxaaPass(
+    encoder: GPUCommandEncoder,
+    inputView: GPUTextureView,
+    outputView: GPUTextureView,
+    width: number,
+    height: number
+  ): void {
+    const bg = this.device.createBindGroup({
+      layout: this.fxaaBGL,
+      entries: [
+        { binding: 0, resource: inputView },
+        { binding: 1, resource: this.linearClampSampler },
+        { binding: 2, resource: outputView },
+      ],
+    });
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(this.fxaaPipeline);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+    pass.end();
+    this.lastDispatchCount++;
+  }
+
+  private runSmaaPass(
+    encoder: GPUCommandEncoder,
+    inputView: GPUTextureView,
+    edgesView: GPUTextureView,
+    weightsView: GPUTextureView,
+    outputView: GPUTextureView,
+    width: number,
+    height: number
+  ): void {
+    const wgX = Math.ceil(width / 8);
+    const wgY = Math.ceil(height / 8);
+
+    const edgeBG = this.device.createBindGroup({
+      layout: this.smaaEdgeBGL,
+      entries: [
+        { binding: 0, resource: inputView },
+        { binding: 1, resource: edgesView },
+      ],
+    });
+    const edgePass = encoder.beginComputePass();
+    edgePass.setPipeline(this.smaaEdgePipeline);
+    edgePass.setBindGroup(0, edgeBG);
+    edgePass.dispatchWorkgroups(wgX, wgY);
+    edgePass.end();
+    this.lastDispatchCount++;
+
+    const weightBG = this.device.createBindGroup({
+      layout: this.smaaWeightBGL,
+      entries: [
+        { binding: 0, resource: edgesView },
+        { binding: 1, resource: weightsView },
+      ],
+    });
+    const weightPass = encoder.beginComputePass();
+    weightPass.setPipeline(this.smaaWeightPipeline);
+    weightPass.setBindGroup(0, weightBG);
+    weightPass.dispatchWorkgroups(wgX, wgY);
+    weightPass.end();
+    this.lastDispatchCount++;
+
+    const blendBG = this.device.createBindGroup({
+      layout: this.smaaBlendBGL,
+      entries: [
+        { binding: 0, resource: inputView },
+        { binding: 1, resource: weightsView },
+        { binding: 2, resource: this.linearClampSampler },
+        { binding: 3, resource: outputView },
+      ],
+    });
+    const blendPass = encoder.beginComputePass();
+    blendPass.setPipeline(this.smaaBlendPipeline);
+    blendPass.setBindGroup(0, blendBG);
+    blendPass.dispatchWorkgroups(wgX, wgY);
+    blendPass.end();
+    this.lastDispatchCount++;
+  }
+
+  private runTsrResolvePass(
+    encoder: GPUCommandEncoder,
+    camera: THREE.PerspectiveCamera,
+    lowColorView: GPUTextureView,
+    lowPosDepthView: GPUTextureView,
+    prevHistView: GPUTextureView,
+    outHistView: GPUTextureView,
+    inW: number,
+    inH: number,
+    outW: number,
+    outH: number,
+    jitterLowX: number,
+    jitterLowY: number,
+    resetHistory: boolean,
+    cameraMoved: boolean
+  ): void {
+    const tsrAb = new ArrayBuffer(224);
+    const tf32 = new Float32Array(tsrAb);
+    const tu32 = new Uint32Array(tsrAb);
+    tf32.set(this.prevUnjitteredViewProj.elements, 0);
+    tf32.set(camera.projectionMatrixInverse.elements, 16);
+    tf32.set(camera.matrixWorld.elements, 32);
+    tu32[48] = inW;
+    tu32[49] = inH;
+    tu32[50] = outW;
+    tu32[51] = outH;
+    tf32[52] = jitterLowX;
+    tf32[53] = jitterLowY;
+    tf32[54] = resetHistory ? 1.0 : 0.0;
+    tf32[55] = cameraMoved ? 1.0 : 0.0;
+    this.device.queue.writeBuffer(this.tsrUniformBuf, 0, tsrAb);
+
+    const tsrBG = this.device.createBindGroup({
+      layout: this.tsrResolveBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.tsrUniformBuf } },
+        { binding: 1, resource: lowColorView },
+        { binding: 2, resource: lowPosDepthView },
+        { binding: 3, resource: prevHistView },
+        { binding: 4, resource: this.linearClampSampler },
+        { binding: 5, resource: outHistView },
+      ],
+    });
+    const tsrPass = encoder.beginComputePass();
+    tsrPass.setPipeline(this.tsrResolvePipeline);
+    tsrPass.setBindGroup(0, tsrBG);
+    tsrPass.dispatchWorkgroups(Math.ceil(outW / 8), Math.ceil(outH / 8));
+    tsrPass.end();
+    this.lastDispatchCount++;
+  }
+
   public render(
     camera: THREE.PerspectiveCamera,
     lightConfig: MainLightConfig,
@@ -1211,6 +1479,13 @@ export class WebGPUHybridRenderer {
       !this.compositeView ||
       !this.easuOutView ||
       !this.tsrHistoryViews ||
+      !this.lowTaaHistoryViews ||
+      !this.aaOutView ||
+      !this.smaaEdgesView ||
+      !this.smaaWeightsView ||
+      !this.lowAaOutView ||
+      !this.lowSmaaEdgesView ||
+      !this.lowSmaaWeightsView ||
       !this.shadowRawView ||
       !this.aoRawView ||
       !this.giRawView ||
@@ -1235,12 +1510,16 @@ export class WebGPUHybridRenderer {
 
     this.frameCounter++;
     const viewMode = this.config.viewMode;
-    const useTSR = this.config.upscaleMode === 'tsr' && viewMode !== 'gbuffer';
+    const isColorView = viewMode !== 'gbuffer';
+    const aaMode = this.config.aaMode;
+    const useTSR = this.config.upscaleMode === 'tsr' && isColorView;
+    const wantsTaa = aaMode === 'taa' || aaMode === 'taa_smaa';
+    const useTemporalJitter = isColorView && (useTSR || wantsTaa);
 
     let jitterLowX = 0;
     let jitterLowY = 0;
     this.jitteredProjGL.copy(camera.projectionMatrix);
-    if (useTSR) {
+    if (useTemporalJitter) {
       const hIdx = (this.frameCounter % 16) + 1;
       jitterLowX = halton(hIdx, 2) - 0.5;
       jitterLowY = halton(hIdx, 3) - 0.5;
@@ -1338,7 +1617,7 @@ export class WebGPUHybridRenderer {
     gbufU[16] = camera.position.x;
     gbufU[17] = camera.position.y;
     gbufU[18] = camera.position.z;
-    gbufU[19] = 1.0;
+    gbufU[19] = this.config.specularAA ? 1.0 : 0.0;
     this.device.queue.writeBuffer(this.gbufUniformBuf, 0, gbufU);
 
     const gbufPass = encoder.beginRenderPass({
@@ -1509,7 +1788,7 @@ export class WebGPUHybridRenderer {
     // =========================================================================
     // STAGE 3: SVGF Spatiotemporal Denoising Compute Passes
     // =========================================================================
-    const svgfReproject = cameraMoved || useTSR;
+    const svgfReproject = cameraMoved || useTemporalJitter;
     let finalShadowAoView: GPUTextureView = this.shadowAoSvgf.temporalColorVarViews[currIdx];
     if (needShadow || needAO) {
       if (this.config.enableSVGF) {
@@ -1702,56 +1981,109 @@ export class WebGPUHybridRenderer {
     compPass.end();
 
     // =========================================================================
-    // STAGE 5: Real-Time Super Resolution (TSR / FSR 1.0 EASU) + RCAS Present
+    // STAGE 5: Real-Time Super Resolution + Anti-Aliasing (TAA / SMAA / FXAA) + RCAS
     // =========================================================================
     let presentSourceView: GPUTextureView = this.compositeView;
     let enableRcas = false;
     const outWgX = Math.ceil(this.outputWidth / 8);
     const outWgY = Math.ceil(this.outputHeight / 8);
+    const tsrReset = this.needsTsrReset || this.needsHistoryReset;
 
     if (useTSR) {
+      // Mode 1: TSR Temporal Super Resolution (includes fixed-sign Halton subpixel accumulation)
       const tsrPrevIdx = this.tsrPingPong;
       const tsrCurrIdx = 1 - this.tsrPingPong;
-
-      const tsrAb = new ArrayBuffer(224);
-      const tf32 = new Float32Array(tsrAb);
-      const tu32 = new Uint32Array(tsrAb);
-      tf32.set(this.prevUnjitteredViewProj.elements, 0);
-      tf32.set(camera.projectionMatrixInverse.elements, 16);
-      tf32.set(camera.matrixWorld.elements, 32);
-      tu32[48] = this.fullWidth;
-      tu32[49] = this.fullHeight;
-      tu32[50] = this.outputWidth;
-      tu32[51] = this.outputHeight;
-      tf32[52] = jitterLowX;
-      tf32[53] = jitterLowY;
-      tf32[54] = this.needsTsrReset || this.needsHistoryReset ? 1.0 : 0.0;
-      tf32[55] = cameraMoved ? 1.0 : 0.0;
-      this.device.queue.writeBuffer(this.tsrUniformBuf, 0, tsrAb);
-
-      const tsrBG = this.device.createBindGroup({
-        layout: this.tsrResolveBGL,
-        entries: [
-          { binding: 0, resource: { buffer: this.tsrUniformBuf } },
-          { binding: 1, resource: this.compositeView },
-          { binding: 2, resource: currGBuf.posDepthView },
-          { binding: 3, resource: this.tsrHistoryViews[tsrPrevIdx] },
-          { binding: 4, resource: this.linearClampSampler },
-          { binding: 5, resource: this.tsrHistoryViews[tsrCurrIdx] },
-        ],
-      });
-      const tsrPass = encoder.beginComputePass();
-      tsrPass.setPipeline(this.tsrResolvePipeline);
-      tsrPass.setBindGroup(0, tsrBG);
-      tsrPass.dispatchWorkgroups(outWgX, outWgY);
-      tsrPass.end();
-      this.lastDispatchCount++;
-
+      this.runTsrResolvePass(
+        encoder,
+        camera,
+        this.compositeView,
+        currGBuf.posDepthView,
+        this.tsrHistoryViews[tsrPrevIdx],
+        this.tsrHistoryViews[tsrCurrIdx],
+        this.fullWidth,
+        this.fullHeight,
+        this.outputWidth,
+        this.outputHeight,
+        jitterLowX,
+        jitterLowY,
+        tsrReset,
+        cameraMoved
+      );
       this.tsrPingPong = tsrCurrIdx;
       this.needsTsrReset = false;
       presentSourceView = this.tsrHistoryViews[tsrCurrIdx];
+
+      // Optional post-TSR spatial AA polish (SMAA / FXAA) before RCAS
+      if (aaMode === 'smaa' || aaMode === 'taa_smaa') {
+        this.runSmaaPass(
+          encoder,
+          presentSourceView,
+          this.smaaEdgesView,
+          this.smaaWeightsView,
+          this.aaOutView,
+          this.outputWidth,
+          this.outputHeight
+        );
+        presentSourceView = this.aaOutView;
+      } else if (aaMode === 'fxaa') {
+        this.runFxaaPass(
+          encoder,
+          presentSourceView,
+          this.aaOutView,
+          this.outputWidth,
+          this.outputHeight
+        );
+        presentSourceView = this.aaOutView;
+      }
       enableRcas = this.config.rcasSharpness > 0.01;
-    } else if (this.config.upscaleMode === 'fsr1' && viewMode !== 'gbuffer') {
+    } else if (this.config.upscaleMode === 'fsr1' && isColorView) {
+      // Mode 2: AMD FSR 1.0 (Per official AMD spec: apply AA BEFORE EASU so EASU never magnifies jaggies!)
+      let easuInputView: GPUTextureView = this.compositeView;
+      if (wantsTaa) {
+        // Render-resolution TAA before EASU (official AMD FSR 1.0 recommended pipeline)
+        const lowPrevIdx = this.lowTaaPingPong;
+        const lowCurrIdx = 1 - this.lowTaaPingPong;
+        this.runTsrResolvePass(
+          encoder,
+          camera,
+          this.compositeView,
+          currGBuf.posDepthView,
+          this.lowTaaHistoryViews[lowPrevIdx],
+          this.lowTaaHistoryViews[lowCurrIdx],
+          this.fullWidth,
+          this.fullHeight,
+          this.fullWidth,
+          this.fullHeight,
+          jitterLowX,
+          jitterLowY,
+          tsrReset,
+          cameraMoved
+        );
+        this.lowTaaPingPong = lowCurrIdx;
+        this.needsTsrReset = false;
+        easuInputView = this.lowTaaHistoryViews[lowCurrIdx];
+      } else if (aaMode === 'smaa') {
+        this.runSmaaPass(
+          encoder,
+          this.compositeView,
+          this.lowSmaaEdgesView,
+          this.lowSmaaWeightsView,
+          this.lowAaOutView,
+          this.fullWidth,
+          this.fullHeight
+        );
+        easuInputView = this.lowAaOutView;
+      } else if (aaMode === 'fxaa') {
+        this.runFxaaPass(
+          encoder,
+          this.compositeView,
+          this.lowAaOutView,
+          this.fullWidth,
+          this.fullHeight
+        );
+        easuInputView = this.lowAaOutView;
+      }
+
       const easuU = new Uint32Array([
         this.fullWidth,
         this.fullHeight,
@@ -1764,7 +2096,7 @@ export class WebGPUHybridRenderer {
         layout: this.fsrEasuBGL,
         entries: [
           { binding: 0, resource: { buffer: this.fsrEasuUniformBuf } },
-          { binding: 1, resource: this.compositeView },
+          { binding: 1, resource: easuInputView },
           { binding: 2, resource: this.easuOutView },
         ],
       });
@@ -1776,10 +2108,84 @@ export class WebGPUHybridRenderer {
       this.lastDispatchCount++;
 
       presentSourceView = this.easuOutView;
+      // If TAA+SMAA is selected with FSR 1.0, also polish the upscaled output with SMAA before RCAS
+      if (aaMode === 'taa_smaa') {
+        this.runSmaaPass(
+          encoder,
+          presentSourceView,
+          this.smaaEdgesView,
+          this.smaaWeightsView,
+          this.aaOutView,
+          this.outputWidth,
+          this.outputHeight
+        );
+        presentSourceView = this.aaOutView;
+      }
       enableRcas = this.config.rcasSharpness > 0.01;
-    } else if (this.config.upscaleMode === 'half_res_rt' && viewMode !== 'gbuffer') {
-      presentSourceView = this.compositeView;
-      enableRcas = this.config.rcasSharpness > 0.01;
+    } else if (isColorView) {
+      // Native 100% ('none') or Mode 3 ('half_res_rt'): apply chosen AA directly!
+      if (wantsTaa) {
+        const tsrPrevIdx = this.tsrPingPong;
+        const tsrCurrIdx = 1 - this.tsrPingPong;
+        this.runTsrResolvePass(
+          encoder,
+          camera,
+          this.compositeView,
+          currGBuf.posDepthView,
+          this.tsrHistoryViews[tsrPrevIdx],
+          this.tsrHistoryViews[tsrCurrIdx],
+          this.fullWidth,
+          this.fullHeight,
+          this.outputWidth,
+          this.outputHeight,
+          jitterLowX,
+          jitterLowY,
+          tsrReset,
+          cameraMoved
+        );
+        this.tsrPingPong = tsrCurrIdx;
+        this.needsTsrReset = false;
+        presentSourceView = this.tsrHistoryViews[tsrCurrIdx];
+
+        if (aaMode === 'taa_smaa') {
+          this.runSmaaPass(
+            encoder,
+            presentSourceView,
+            this.smaaEdgesView,
+            this.smaaWeightsView,
+            this.aaOutView,
+            this.outputWidth,
+            this.outputHeight
+          );
+          presentSourceView = this.aaOutView;
+        }
+        enableRcas = this.config.rcasSharpness > 0.01;
+      } else if (aaMode === 'smaa') {
+        this.runSmaaPass(
+          encoder,
+          this.compositeView,
+          this.lowSmaaEdgesView,
+          this.lowSmaaWeightsView,
+          this.lowAaOutView,
+          this.fullWidth,
+          this.fullHeight
+        );
+        presentSourceView = this.lowAaOutView;
+        enableRcas = this.config.upscaleMode === 'half_res_rt' && this.config.rcasSharpness > 0.01;
+      } else if (aaMode === 'fxaa') {
+        this.runFxaaPass(
+          encoder,
+          this.compositeView,
+          this.lowAaOutView,
+          this.fullWidth,
+          this.fullHeight
+        );
+        presentSourceView = this.lowAaOutView;
+        enableRcas = this.config.upscaleMode === 'half_res_rt' && this.config.rcasSharpness > 0.01;
+      } else {
+        presentSourceView = this.compositeView;
+        enableRcas = this.config.upscaleMode === 'half_res_rt' && this.config.rcasSharpness > 0.01;
+      }
     }
 
     const presU = new Float32Array([

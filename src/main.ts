@@ -15,10 +15,12 @@ import { ModelLoader } from './scene/GltfLoader';
 import { SkyBoxGenerator } from './scene/SkyBoxGenerator';
 import { PerfHud } from './ui/PerfHud';
 import {
+  PathTraceAAMode,
   PathTraceRenderer,
   PathTraceRenderMode,
 } from './renderers/pathtrace/PathTraceRenderer';
 import {
+  AAMode,
   HybridViewMode,
   UpscaleMode,
   WebGPUHybridRenderer,
@@ -91,7 +93,7 @@ class App {
   private upscaleUi = {
     webgpuMode: 'none' as UpscaleMode,
     qualityPreset: 'native',
-    rcasSharpness: 0.55,
+    rcasSharpness: 0.35,
   };
 
   private campusViewState = {
@@ -122,6 +124,9 @@ class App {
   private upscaleWebGpuModeCtrl!: Controller;
   private upscalePtFsrCtrl!: Controller;
   private upscalePresetCtrl!: Controller;
+  private aaWebGpuCtrl!: Controller;
+  private aaSpecularCtrl!: Controller;
+  private aaPtCtrl!: Controller;
   private upscaleSharpnessCtrl!: Controller;
   private hybridRenderScaleCtrl!: Controller;
   private hybridGiScaleCtrl!: Controller;
@@ -438,11 +443,20 @@ class App {
 
     const isWebGPU = isHybrid || isDDGI || isLumen;
     const isHalfResAllRT = isWebGPU && this.hybridRenderer.config.upscaleMode === 'half_res_rt';
-    const webgpuUsesSharp = isWebGPU && this.hybridRenderer.config.upscaleMode !== 'none';
+    const webgpuUsesTaa =
+      isWebGPU &&
+      (this.hybridRenderer.config.upscaleMode === 'tsr' ||
+        this.hybridRenderer.config.aaMode === 'taa' ||
+        this.hybridRenderer.config.aaMode === 'taa_smaa');
+    const webgpuUsesSharp =
+      isWebGPU && (this.hybridRenderer.config.upscaleMode !== 'none' || webgpuUsesTaa);
     const ptUsesFsr = isPT && this.pathTraceRenderer.config.enableFsr1;
     setVisible(this.upscaleWebGpuModeCtrl, isWebGPU);
     setVisible(this.upscalePtFsrCtrl, isPT);
     setVisible(this.upscalePresetCtrl, isRayTraced && !isHalfResAllRT);
+    setVisible(this.aaWebGpuCtrl, isWebGPU);
+    setVisible(this.aaSpecularCtrl, isWebGPU);
+    setVisible(this.aaPtCtrl, isPT);
     setVisible(this.upscaleSharpnessCtrl, webgpuUsesSharp || ptUsesFsr);
     setVisible(this.hybridRenderScaleCtrl, isHybrid && !isHalfResAllRT);
 
@@ -1216,9 +1230,9 @@ class App {
     );
 
     // =========================================================================
-    // 2b. Unified Upscaling & Low-Res Comparison Panel (TSR / FSR 1.0 / Half-Res All-RT)
+    // 2b. Unified Upscaling & Anti-Aliasing Panel (TSR / FSR 1.0 / Half-Res RT + TAA / SMAA / FXAA)
     // =========================================================================
-    this.upscaleFolder = this.gui.addFolder('超分辨率对比 (Upscaling)');
+    this.upscaleFolder = this.gui.addFolder('超分辨率与抗锯齿 (Upscaling & AA)');
 
     const webgpuUpscaleModes: Record<string, UpscaleMode> = {
       '原生 / 双线性对照 (Bilinear)': 'none',
@@ -1287,6 +1301,42 @@ class App {
           this.ptControllers.forEach((c) => c.updateDisplay());
           this.pathTraceRenderer.resetAccumulation(false);
         }
+      });
+
+    const webgpuAaOptions: Record<string, AAMode> = {
+      '关闭 (Off)': 'none',
+      'FXAA 3.11 (极速 · 零拖影)': 'fxaa',
+      'SMAA 1x (锐利 · 零拖影)': 'smaa',
+      'TAA / DLAA (推荐 · 消闪烁)': 'taa',
+      'TAA + SMAA (极致平滑)': 'taa_smaa',
+    };
+
+    this.aaWebGpuCtrl = this.upscaleFolder
+      .add(hCfg, 'aaMode', webgpuAaOptions)
+      .name('抗锯齿方案 (AA)')
+      .onChange(() => {
+        this.hybridRenderer.resetHistory(false);
+        this.updateGuiVisibility();
+      });
+
+    this.aaSpecularCtrl = this.upscaleFolder
+      .add(hCfg, 'specularAA')
+      .name('几何高光抗锯齿 (Specular AA)')
+      .onChange(() => {
+        this.hybridRenderer.resetHistory(false);
+      });
+
+    const ptAaOptions: Record<string, PathTraceAAMode> = {
+      '关闭 (Off)': 'none',
+      'FXAA 3.11 (极速)': 'fxaa',
+      'SMAA 1x (推荐 · 锐利)': 'smaa',
+    };
+
+    this.aaPtCtrl = this.upscaleFolder
+      .add(ptCfg, 'aaMode', ptAaOptions)
+      .name('抗锯齿 (SVGF/超分)')
+      .onChange(() => {
+        this.pathTraceRenderer.invalidateFilter();
       });
 
     this.upscaleSharpnessCtrl = this.upscaleFolder
@@ -1857,9 +1907,22 @@ class App {
           : this.hybridRenderer.config.enableSVGF
             ? `SVGF · ${upMode === 'half_res_rt' ? '0.5x RT' : giScaleLabel}`
             : `1 spp Raw`;
-      const sampleLabel = upTag && upMode !== 'half_res_rt'
-        ? `${upTag} · ${baseSampleLabel}`
-        : baseSampleLabel;
+      const aaMap: Record<AAMode, string | null> = {
+        none: null,
+        fxaa: 'FXAA',
+        smaa: 'SMAA',
+        taa: upMode === 'tsr' ? null : 'TAA',
+        taa_smaa: upMode === 'tsr' ? 'SMAA' : 'TAA+SMAA',
+      };
+      const aaTag = aaMap[this.hybridRenderer.config.aaMode];
+      const prefixTags = [
+        upTag && upMode !== 'half_res_rt' ? upTag : null,
+        aaTag,
+      ].filter((t): t is string => t !== null);
+      const sampleLabel =
+        prefixTags.length > 0
+          ? `${prefixTags.join(' + ')} · ${baseSampleLabel}`
+          : baseSampleLabel;
 
       this.perfHud.update({
         mode: hViewMap[this.hybridRenderer.config.viewMode],
@@ -1904,14 +1967,20 @@ class App {
       const ptResText = ptScaled
         ? `${ptRes.width}×${ptRes.height} → ${Math.floor(drawSize.x)}×${Math.floor(drawSize.y)}`
         : `${ptRes.width} × ${ptRes.height}`;
+      const ptAaActive =
+        this.pathTraceRenderer.config.aaMode !== 'none' &&
+        (this.pathTraceRenderer.config.enableSVGF || ptScaled || this.pathTraceRenderer.config.enableFsr1);
+      const ptAaPrefix = ptAaActive
+        ? `${this.pathTraceRenderer.config.aaMode.toUpperCase()} · `
+        : '';
       const ptFsrPrefix = this.pathTraceRenderer.config.enableFsr1 ? 'FSR1 · ' : '';
       const prefix = this.pathTraceRenderer.config.enableSVGF ? 'SVGF' : 'PT';
       const modeLabelMap: Record<PathTraceRenderMode, string> = {
-        full: `${ptFsrPrefix}${prefix} · FULL`,
-        rt_shadow: `${ptFsrPrefix}${prefix} · SHADOW`,
-        rt_ao: `${ptFsrPrefix}${prefix} · AO`,
-        rt_gi: `${ptFsrPrefix}${prefix} · GI`,
-        direct_only: `${ptFsrPrefix}${prefix} · DIRECT`,
+        full: `${ptFsrPrefix}${ptAaPrefix}${prefix} · FULL`,
+        rt_shadow: `${ptFsrPrefix}${ptAaPrefix}${prefix} · SHADOW`,
+        rt_ao: `${ptFsrPrefix}${ptAaPrefix}${prefix} · AO`,
+        rt_gi: `${ptFsrPrefix}${ptAaPrefix}${prefix} · GI`,
+        direct_only: `${ptFsrPrefix}${ptAaPrefix}${prefix} · DIRECT`,
         albedo_normal: 'PT · DEBUG',
       };
       this.perfHud.update({

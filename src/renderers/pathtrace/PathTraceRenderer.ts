@@ -12,6 +12,10 @@ import {
   svgfVarianceInitFragmentShader,
   webglFsrEasuFragmentShader,
   webglFsrRcasFragmentShader,
+  webglFxaaFragmentShader,
+  webglSmaaBlendFragmentShader,
+  webglSmaaEdgeFragmentShader,
+  webglSmaaWeightFragmentShader,
 } from './svgfShaders';
 
 export type PathTraceRenderMode =
@@ -30,6 +34,8 @@ export const RENDER_MODE_TO_INT: Record<PathTraceRenderMode, number> = {
   direct_only: 4,
   albedo_normal: 5,
 };
+
+export type PathTraceAAMode = 'none' | 'fxaa' | 'smaa';
 
 export interface PathTraceConfig {
   renderMode: PathTraceRenderMode;
@@ -54,6 +60,7 @@ export interface PathTraceConfig {
   splitCompare: boolean;
   splitPos: number;
   showVariance: boolean;
+  aaMode: PathTraceAAMode;
   enableFsr1: boolean;
   rcasSharpness: number;
 }
@@ -82,8 +89,9 @@ export class PathTraceRenderer {
     splitCompare: false,
     splitPos: 0.5,
     showVariance: false,
+    aaMode: 'smaa',
     enableFsr1: false,
-    rcasSharpness: 0.55,
+    rcasSharpness: 0.35,
   };
 
   private renderer: THREE.WebGLRenderer;
@@ -95,6 +103,10 @@ export class PathTraceRenderer {
   private varianceScene: THREE.Scene;
   private atrousScene: THREE.Scene;
   private displayScene: THREE.Scene;
+  private fxaaScene: THREE.Scene;
+  private smaaEdgeScene: THREE.Scene;
+  private smaaWeightScene: THREE.Scene;
+  private smaaBlendScene: THREE.Scene;
   private easuScene: THREE.Scene;
   private rcasScene: THREE.Scene;
 
@@ -103,6 +115,10 @@ export class PathTraceRenderer {
   private varianceMaterial: THREE.ShaderMaterial;
   private atrousMaterial: THREE.ShaderMaterial;
   private displayMaterial: THREE.ShaderMaterial;
+  private fxaaMaterial: THREE.ShaderMaterial;
+  private smaaEdgeMaterial: THREE.ShaderMaterial;
+  private smaaWeightMaterial: THREE.ShaderMaterial;
+  private smaaBlendMaterial: THREE.ShaderMaterial;
   private easuMaterial: THREE.ShaderMaterial;
   private rcasMaterial: THREE.ShaderMaterial;
 
@@ -114,6 +130,9 @@ export class PathTraceRenderer {
   // Single-attachment ping-pong buffers for Variance Init + Atrous passes
   private atrousTargets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
   private ldrTarget: THREE.WebGLRenderTarget;
+  private aaTarget: THREE.WebGLRenderTarget;
+  private smaaEdgeTarget: THREE.WebGLRenderTarget;
+  private smaaWeightTarget: THREE.WebGLRenderTarget;
   private easuTarget: THREE.WebGLRenderTarget;
   private outWidth = 1;
   private outHeight = 1;
@@ -178,6 +197,33 @@ export class PathTraceRenderer {
       format: THREE.RGBAFormat,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+    this.aaTarget = new THREE.WebGLRenderTarget(2, 2, {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+    this.smaaEdgeTarget = new THREE.WebGLRenderTarget(2, 2, {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+    this.smaaWeightTarget = new THREE.WebGLRenderTarget(2, 2, {
+      type: THREE.UnsignedByteType,
+      format: THREE.RGBAFormat,
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
       depthBuffer: false,
       stencilBuffer: false,
       generateMipmaps: false,
@@ -339,6 +385,59 @@ export class PathTraceRenderer {
     this.displayScene = new THREE.Scene();
     this.displayScene.add(new THREE.Mesh(quadGeo, this.displayMaterial));
 
+    this.fxaaMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: webglFxaaFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uInputTex: { value: null },
+      },
+    });
+    this.fxaaScene = new THREE.Scene();
+    this.fxaaScene.add(new THREE.Mesh(quadGeo, this.fxaaMaterial));
+
+    this.smaaEdgeMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: webglSmaaEdgeFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uColorTex: { value: null },
+      },
+    });
+    this.smaaEdgeScene = new THREE.Scene();
+    this.smaaEdgeScene.add(new THREE.Mesh(quadGeo, this.smaaEdgeMaterial));
+
+    this.smaaWeightMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: webglSmaaWeightFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uEdgesTex: { value: null },
+      },
+    });
+    this.smaaWeightScene = new THREE.Scene();
+    this.smaaWeightScene.add(new THREE.Mesh(quadGeo, this.smaaWeightMaterial));
+
+    this.smaaBlendMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: webglSmaaBlendFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uColorTex: { value: null },
+        uWeightsTex: { value: null },
+      },
+    });
+    this.smaaBlendScene = new THREE.Scene();
+    this.smaaBlendScene.add(new THREE.Mesh(quadGeo, this.smaaBlendMaterial));
+
     this.easuMaterial = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: fullScreenVertexShader,
@@ -471,6 +570,9 @@ export class PathTraceRenderer {
     this.atrousTargets[0].setSize(w, h);
     this.atrousTargets[1].setSize(w, h);
     this.ldrTarget.setSize(w, h);
+    this.aaTarget.setSize(w, h);
+    this.smaaEdgeTarget.setSize(w, h);
+    this.smaaWeightTarget.setSize(w, h);
     this.sampleCount = 0;
     this.needsHardReset = true;
   }
@@ -702,6 +804,12 @@ export class PathTraceRenderer {
     const drawW = Math.max(1, Math.floor(drawSize.x));
     const drawH = Math.max(1, Math.floor(drawSize.y));
     const useFsr1 = this.config.enableFsr1 && (this.rtWidth < drawW || this.config.rcasSharpness > 0.01);
+    // Apply post-process AA when SVGF is active (which disables primary ray jitter) or when upscaling;
+    // un-denoised native 100% Path Tracing already has exact Monte Carlo SSAA via primary ray jitter!
+    const useAA =
+      this.config.aaMode !== 'none' &&
+      !this.config.showVariance &&
+      (shouldDenoise || this.rtWidth < drawW || useFsr1);
 
     if (useFsr1) {
       if (this.outWidth !== drawW || this.outHeight !== drawH) {
@@ -713,7 +821,32 @@ export class PathTraceRenderer {
       this.renderer.setRenderTarget(this.ldrTarget);
       this.renderer.render(this.displayScene, this.quadCamera);
 
-      this.easuMaterial.uniforms.uInputTex.value = this.ldrTarget.texture;
+      // Per AMD FSR 1.0 spec: run AA BEFORE EASU so EASU upscales smooth edges instead of magnifying jaggies
+      let easuInputTex: THREE.Texture = this.ldrTarget.texture;
+      if (useAA) {
+        if (this.config.aaMode === 'smaa') {
+          this.smaaEdgeMaterial.uniforms.uColorTex.value = this.ldrTarget.texture;
+          this.renderer.setRenderTarget(this.smaaEdgeTarget);
+          this.renderer.render(this.smaaEdgeScene, this.quadCamera);
+
+          this.smaaWeightMaterial.uniforms.uEdgesTex.value = this.smaaEdgeTarget.texture;
+          this.renderer.setRenderTarget(this.smaaWeightTarget);
+          this.renderer.render(this.smaaWeightScene, this.quadCamera);
+
+          this.smaaBlendMaterial.uniforms.uColorTex.value = this.ldrTarget.texture;
+          this.smaaBlendMaterial.uniforms.uWeightsTex.value = this.smaaWeightTarget.texture;
+          this.renderer.setRenderTarget(this.aaTarget);
+          this.renderer.render(this.smaaBlendScene, this.quadCamera);
+          easuInputTex = this.aaTarget.texture;
+        } else if (this.config.aaMode === 'fxaa') {
+          this.fxaaMaterial.uniforms.uInputTex.value = this.ldrTarget.texture;
+          this.renderer.setRenderTarget(this.aaTarget);
+          this.renderer.render(this.fxaaScene, this.quadCamera);
+          easuInputTex = this.aaTarget.texture;
+        }
+      }
+
+      this.easuMaterial.uniforms.uInputTex.value = easuInputTex;
       this.easuMaterial.uniforms.uInputRes.value.set(this.rtWidth, this.rtHeight);
       this.easuMaterial.uniforms.uOutputRes.value.set(drawW, drawH);
       this.renderer.setRenderTarget(this.easuTarget);
@@ -723,6 +856,28 @@ export class PathTraceRenderer {
       this.rcasMaterial.uniforms.uSharpness.value = this.config.rcasSharpness;
       this.renderer.setRenderTarget(null);
       this.renderer.render(this.rcasScene, this.quadCamera);
+    } else if (useAA) {
+      this.renderer.setRenderTarget(this.ldrTarget);
+      this.renderer.render(this.displayScene, this.quadCamera);
+
+      if (this.config.aaMode === 'smaa') {
+        this.smaaEdgeMaterial.uniforms.uColorTex.value = this.ldrTarget.texture;
+        this.renderer.setRenderTarget(this.smaaEdgeTarget);
+        this.renderer.render(this.smaaEdgeScene, this.quadCamera);
+
+        this.smaaWeightMaterial.uniforms.uEdgesTex.value = this.smaaEdgeTarget.texture;
+        this.renderer.setRenderTarget(this.smaaWeightTarget);
+        this.renderer.render(this.smaaWeightScene, this.quadCamera);
+
+        this.smaaBlendMaterial.uniforms.uColorTex.value = this.ldrTarget.texture;
+        this.smaaBlendMaterial.uniforms.uWeightsTex.value = this.smaaWeightTarget.texture;
+        this.renderer.setRenderTarget(null);
+        this.renderer.render(this.smaaBlendScene, this.quadCamera);
+      } else {
+        this.fxaaMaterial.uniforms.uInputTex.value = this.ldrTarget.texture;
+        this.renderer.setRenderTarget(null);
+        this.renderer.render(this.fxaaScene, this.quadCamera);
+      }
     } else {
       this.renderer.setRenderTarget(null);
       this.renderer.render(this.displayScene, this.quadCamera);
@@ -738,12 +893,19 @@ export class PathTraceRenderer {
     this.atrousTargets[0].dispose();
     this.atrousTargets[1].dispose();
     this.ldrTarget.dispose();
+    this.aaTarget.dispose();
+    this.smaaEdgeTarget.dispose();
+    this.smaaWeightTarget.dispose();
     this.easuTarget.dispose();
     this.traceMaterial.dispose();
     this.temporalMaterial.dispose();
     this.varianceMaterial.dispose();
     this.atrousMaterial.dispose();
     this.displayMaterial.dispose();
+    this.fxaaMaterial.dispose();
+    this.smaaEdgeMaterial.dispose();
+    this.smaaWeightMaterial.dispose();
+    this.smaaBlendMaterial.dispose();
     this.easuMaterial.dispose();
     this.rcasMaterial.dispose();
   }

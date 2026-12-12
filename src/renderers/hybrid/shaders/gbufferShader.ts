@@ -1,7 +1,7 @@
 export const gbufferWGSL = /* wgsl */ `
 struct CameraUniforms {
-  viewProj : mat4x4<f32>,
-  cameraPos : vec4<f32>,
+  viewProj  : mat4x4<f32>,
+  cameraPos : vec4<f32>, // xyz = world camera pos, w = enableSpecularAA (0.0 or 1.0)
 };
 
 struct MaterialData {
@@ -66,11 +66,22 @@ fn fs_main(in : VertexOut, @builtin(front_facing) frontFacing : bool) -> GBuffer
     n = -n;
   }
 
+  // Geometric Specular AA (Kaplanyan / Valve normal-derivative roughness filter):
+  // Suppresses high-frequency specular aliasing/fireflies on distant architectural edges & glass.
+  var finalRoughness = roughness;
+  if (uCamera.cameraPos.w > 0.5) {
+    let dndu = dpdx(n);
+    let dndv = dpdy(n);
+    let variance = 0.25 * (dot(dndu, dndu) + dot(dndv, dndv));
+    let kernelRoughness2 = min(2.0 * variance, 0.18);
+    finalRoughness = sqrt(clamp(roughness * roughness + kernelRoughness2, 0.0016, 1.0));
+  }
+
   let linearDist = length(in.worldPos - uCamera.cameraPos.xyz);
 
   var out : GBufferOut;
   out.posDepth = vec4<f32>(in.worldPos, linearDist);
-  out.normalRough = vec4<f32>(n, roughness);
+  out.normalRough = vec4<f32>(n, finalRoughness);
   out.albedoMat = vec4<f32>(albedo, f32(in.matIdx + 1u));
   return out;
 }

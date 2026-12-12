@@ -732,3 +732,329 @@ void main() {
   fragColor = vec4(sharp, 1.0);
 }
 `;
+
+// ============================================================================
+// WebGL2 FXAA 3.11 High Quality Fragment Shader
+// ============================================================================
+export const webglFxaaFragmentShader = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uInputTex;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+float fxaaLuma(vec3 c) {
+  return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+  ivec2 dims = textureSize(uInputTex, 0);
+  ivec2 maxC = dims - ivec2(1);
+  vec2 rcpFrame = 1.0 / vec2(dims);
+  vec2 uv = vUv;
+  ivec2 p = clamp(ivec2(floor(uv * vec2(dims))), ivec2(0), maxC);
+
+  vec3 rgbM = texelFetch(uInputTex, p, 0).rgb;
+  float lumaM = fxaaLuma(rgbM);
+  float lumaN = fxaaLuma(texelFetch(uInputTex, clamp(p + ivec2( 0,  1), ivec2(0), maxC), 0).rgb);
+  float lumaS = fxaaLuma(texelFetch(uInputTex, clamp(p + ivec2( 0, -1), ivec2(0), maxC), 0).rgb);
+  float lumaW = fxaaLuma(texelFetch(uInputTex, clamp(p + ivec2(-1,  0), ivec2(0), maxC), 0).rgb);
+  float lumaE = fxaaLuma(texelFetch(uInputTex, clamp(p + ivec2( 1,  0), ivec2(0), maxC), 0).rgb);
+
+  float rangeMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+  float rangeMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+  float range = rangeMax - rangeMin;
+
+  if (range < max(0.0312, rangeMax * 0.125)) {
+    fragColor = vec4(rgbM, 1.0);
+    return;
+  }
+
+  float lumaNW = fxaaLuma(texelFetch(uInputTex, clamp(p + ivec2(-1,  1), ivec2(0), maxC), 0).rgb);
+  float lumaNE = fxaaLuma(texelFetch(uInputTex, clamp(p + ivec2( 1,  1), ivec2(0), maxC), 0).rgb);
+  float lumaSW = fxaaLuma(texelFetch(uInputTex, clamp(p + ivec2(-1, -1), ivec2(0), maxC), 0).rgb);
+  float lumaSE = fxaaLuma(texelFetch(uInputTex, clamp(p + ivec2( 1, -1), ivec2(0), maxC), 0).rgb);
+
+  float lumaNS = lumaN + lumaS;
+  float lumaWE = lumaW + lumaE;
+  float lumaNWSW = lumaNW + lumaSW;
+  float lumaNESE = lumaNE + lumaSE;
+  float lumaNWNE = lumaNW + lumaNE;
+  float lumaSWSE = lumaSW + lumaSE;
+
+  float subpixAvg = (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNESE) * (1.0 / 12.0);
+  float subpixClamped = clamp(abs(subpixAvg - lumaM) / range, 0.0, 1.0);
+  float subpixSmooth = (-2.0 * subpixClamped + 3.0) * subpixClamped * subpixClamped;
+  float subpixBlend = subpixSmooth * subpixSmooth * 0.75;
+
+  float edgeH = abs(-2.0 * lumaW + lumaNWSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNESE);
+  float edgeV = abs(-2.0 * lumaN + lumaNWNE) + abs(-2.0 * lumaM + lumaWE) * 2.0 + abs(-2.0 * lumaS + lumaSWSE);
+  bool isHorz = edgeH >= edgeV;
+
+  float luma1 = isHorz ? lumaS : lumaW;
+  float luma2 = isHorz ? lumaN : lumaE;
+  float grad1 = abs(luma1 - lumaM);
+  float grad2 = abs(luma2 - lumaM);
+  bool is1Steepest = grad1 >= grad2;
+  float gradScaled = 0.25 * max(grad1, grad2);
+
+  float stepLen = isHorz ? rcpFrame.y : rcpFrame.x;
+  float lumaLocalAvg;
+  if (is1Steepest) {
+    stepLen = -stepLen;
+    lumaLocalAvg = 0.5 * (luma1 + lumaM);
+  } else {
+    lumaLocalAvg = 0.5 * (luma2 + lumaM);
+  }
+
+  vec2 currUv = uv;
+  if (isHorz) currUv.y += stepLen * 0.5;
+  else currUv.x += stepLen * 0.5;
+
+  vec2 off = isHorz ? vec2(rcpFrame.x, 0.0) : vec2(0.0, rcpFrame.y);
+  vec2 uv1 = currUv - off;
+  vec2 uv2 = currUv + off;
+
+  float lumaEnd1 = fxaaLuma(texture(uInputTex, uv1).rgb) - lumaLocalAvg;
+  float lumaEnd2 = fxaaLuma(texture(uInputTex, uv2).rgb) - lumaLocalAvg;
+  bool reached1 = abs(lumaEnd1) >= gradScaled;
+  bool reached2 = abs(lumaEnd2) >= gradScaled;
+
+  const float steps[10] = float[10](1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+  for (int i = 0; i < 10; i++) {
+    if (reached1 && reached2) break;
+    float s = steps[i];
+    if (!reached1) {
+      uv1 -= off * s;
+      lumaEnd1 = fxaaLuma(texture(uInputTex, uv1).rgb) - lumaLocalAvg;
+      reached1 = abs(lumaEnd1) >= gradScaled;
+    }
+    if (!reached2) {
+      uv2 += off * s;
+      lumaEnd2 = fxaaLuma(texture(uInputTex, uv2).rgb) - lumaLocalAvg;
+      reached2 = abs(lumaEnd2) >= gradScaled;
+    }
+  }
+
+  float dist1 = isHorz ? (uv.x - uv1.x) : (uv.y - uv1.y);
+  float dist2 = isHorz ? (uv2.x - uv.x) : (uv2.y - uv.y);
+  bool isDir1 = dist1 < dist2;
+  float distMin = min(dist1, dist2);
+  float edgeThickness = max(dist1 + dist2, 1e-6);
+
+  bool isLumaCenterSmaller = lumaM < lumaLocalAvg;
+  bool correctVar = ((isDir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isLumaCenterSmaller;
+  float pixelOff = -distMin / edgeThickness + 0.5;
+  float finalOffset = max(correctVar ? pixelOff : 0.0, subpixBlend);
+
+  vec2 finalUv = uv;
+  if (isHorz) finalUv.y += finalOffset * stepLen;
+  else finalUv.x += finalOffset * stepLen;
+
+  fragColor = vec4(texture(uInputTex, finalUv).rgb, 1.0);
+}
+`;
+
+// ============================================================================
+// WebGL2 SMAA 1x (3-Pass Subpixel Morphological Anti-Aliasing)
+// ============================================================================
+export const webglSmaaEdgeFragmentShader = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uColorTex;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+float maxComp3(vec3 v) {
+  return max(v.r, max(v.g, v.b));
+}
+
+void main() {
+  ivec2 dims = textureSize(uColorTex, 0);
+  ivec2 maxC = dims - ivec2(1);
+  ivec2 p = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), maxC);
+
+  vec3 c  = texelFetch(uColorTex, p, 0).rgb;
+  vec3 cL = texelFetch(uColorTex, clamp(p + ivec2(-1,  0), ivec2(0), maxC), 0).rgb;
+  vec3 cT = texelFetch(uColorTex, clamp(p + ivec2( 0, -1), ivec2(0), maxC), 0).rgb;
+
+  float dL = maxComp3(abs(c - cL));
+  float dT = maxComp3(abs(c - cT));
+
+  const float threshold = 0.065;
+  float eL = dL >= threshold ? 1.0 : 0.0;
+  float eT = dT >= threshold ? 1.0 : 0.0;
+
+  if (eL + eT > 0.0) {
+    vec3 cR  = texelFetch(uColorTex, clamp(p + ivec2( 1,  0), ivec2(0), maxC), 0).rgb;
+    vec3 cB  = texelFetch(uColorTex, clamp(p + ivec2( 0,  1), ivec2(0), maxC), 0).rgb;
+    vec3 cL2 = texelFetch(uColorTex, clamp(p + ivec2(-2,  0), ivec2(0), maxC), 0).rgb;
+    vec3 cT2 = texelFetch(uColorTex, clamp(p + ivec2( 0, -2), ivec2(0), maxC), 0).rgb;
+
+    float dR  = maxComp3(abs(c - cR));
+    float dB  = maxComp3(abs(c - cB));
+    float dL2 = maxComp3(abs(cL - cL2));
+    float dT2 = maxComp3(abs(cT - cT2));
+
+    float maxDelta = max(max(max(dL, dT), max(dR, dB)), max(dL2, dT2));
+    if (dL < 0.5 * maxDelta) eL = 0.0;
+    if (dT < 0.5 * maxDelta) eT = 0.0;
+  }
+
+  fragColor = vec4(eL, eT, 0.0, 1.0);
+}
+`;
+
+export const webglSmaaWeightFragmentShader = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uEdgesTex;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+vec2 loadEdge(ivec2 p, ivec2 maxC) {
+  if (p.x < 0 || p.y < 0 || p.x > maxC.x || p.y > maxC.y) return vec2(0.0);
+  return texelFetch(uEdgesTex, p, 0).rg;
+}
+
+float positiveTrapezoidArea(float a, float b) {
+  if (a <= 0.0 && b <= 0.0) return 0.0;
+  if (a >= 0.0 && b >= 0.0) return 0.5 * (a + b);
+  float posVal = max(a, b);
+  return 0.5 * (posVal * posVal) / max(abs(a) + abs(b), 1e-5);
+}
+
+vec2 evalSmaaArea(float d1, float d2, float yL, float yR) {
+  float L = d1 + d2 + 1.0;
+  if (L <= 0.5 || (abs(yL) < 1e-4 && abs(yR) < 1e-4)) return vec2(0.0);
+
+  float a, b;
+  if (yL * yR > 0.0) {
+    float halfL = max(0.5 * L, 0.5);
+    float t0 = clamp(min(d1, L - d1) / halfL, 0.0, 1.0);
+    float t1 = clamp(min(d1 + 1.0, L - (d1 + 1.0)) / halfL, 0.0, 1.0);
+    a = yL * (1.0 - t0);
+    b = yL * (1.0 - t1);
+  } else {
+    float invL = 1.0 / L;
+    a = mix(yL, yR, d1 * invL);
+    b = mix(yL, yR, (d1 + 1.0) * invL);
+  }
+
+  return vec2(
+    clamp(positiveTrapezoidArea(a, b), 0.0, 0.5),
+    clamp(positiveTrapezoidArea(-a, -b), 0.0, 0.5)
+  );
+}
+
+void main() {
+  ivec2 dims = textureSize(uEdgesTex, 0);
+  ivec2 maxC = dims - ivec2(1);
+  ivec2 p = clamp(ivec2(floor(gl_FragCoord.xy)), ivec2(0), maxC);
+  vec2 e = loadEdge(p, maxC);
+  vec4 weights = vec4(0.0);
+
+  const int maxSteps = 16;
+
+  if (e.g > 0.5) {
+    int dLeft = 0;
+    for (int i = 1; i <= maxSteps; i++) {
+      if (loadEdge(p + ivec2(-i, 0), maxC).g > 0.5) dLeft = i;
+      else break;
+    }
+    int dRight = 0;
+    for (int i = 1; i <= maxSteps; i++) {
+      if (loadEdge(p + ivec2(i, 0), maxC).g > 0.5) dRight = i;
+      else break;
+    }
+
+    int leftX = p.x - dLeft;
+    int rightX = p.x + dRight + 1;
+    float eL_neg = loadEdge(ivec2(leftX,  p.y - 1), maxC).r;
+    float eL_pos = loadEdge(ivec2(leftX,  p.y),     maxC).r;
+    float eR_neg = loadEdge(ivec2(rightX, p.y - 1), maxC).r;
+    float eR_pos = loadEdge(ivec2(rightX, p.y),     maxC).r;
+
+    vec2 area = evalSmaaArea(float(dLeft), float(dRight), 0.5 * (eL_pos - eL_neg), 0.5 * (eR_pos - eR_neg));
+    weights.x = area.x;
+    weights.y = area.y;
+  }
+
+  if (e.r > 0.5) {
+    int dNeg = 0;
+    for (int i = 1; i <= maxSteps; i++) {
+      if (loadEdge(p + ivec2(0, -i), maxC).r > 0.5) dNeg = i;
+      else break;
+    }
+    int dPos = 0;
+    for (int i = 1; i <= maxSteps; i++) {
+      if (loadEdge(p + ivec2(0, i), maxC).r > 0.5) dPos = i;
+      else break;
+    }
+
+    int negY = p.y - dNeg;
+    int posY = p.y + dPos + 1;
+    float eN_left  = loadEdge(ivec2(p.x - 1, negY), maxC).g;
+    float eN_right = loadEdge(ivec2(p.x,     negY), maxC).g;
+    float eP_left  = loadEdge(ivec2(p.x - 1, posY), maxC).g;
+    float eP_right = loadEdge(ivec2(p.x,     posY), maxC).g;
+
+    vec2 area = evalSmaaArea(float(dNeg), float(dPos), 0.5 * (eN_right - eN_left), 0.5 * (eP_right - eP_left));
+    weights.z = area.x;
+    weights.w = area.y;
+  }
+
+  fragColor = weights;
+}
+`;
+
+export const webglSmaaBlendFragmentShader = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uColorTex;
+uniform sampler2D uWeightsTex;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+void main() {
+  ivec2 dims = textureSize(uColorTex, 0);
+  ivec2 maxC = dims - ivec2(1);
+  vec2 rcp = 1.0 / vec2(dims);
+  ivec2 p = clamp(ivec2(floor(vUv * vec2(dims))), ivec2(0), maxC);
+  vec2 uv = vUv;
+
+  vec4 wCurr = texelFetch(uWeightsTex, p, 0);
+  vec4 wPosY = texelFetch(uWeightsTex, clamp(p + ivec2(0, 1), ivec2(0), maxC), 0);
+  vec4 wPosX = texelFetch(uWeightsTex, clamp(p + ivec2(1, 0), ivec2(0), maxC), 0);
+
+  vec4 a = vec4(wPosX.w, wPosY.y, wCurr.z, wCurr.x);
+  if (dot(a, vec4(1.0)) < 1e-5) {
+    fragColor = vec4(texelFetch(uColorTex, p, 0).rgb, 1.0);
+    return;
+  }
+
+  bool horiz = max(a.x, a.z) > max(a.y, a.w);
+  vec2 blendWeights;
+  vec2 uvA = uv;
+  vec2 uvB = uv;
+
+  if (horiz) {
+    blendWeights = vec2(a.x, a.z);
+    uvA.x += a.x * rcp.x;
+    uvB.x -= a.z * rcp.x;
+  } else {
+    blendWeights = vec2(a.y, a.w);
+    uvA.y += a.y * rcp.y;
+    uvB.y -= a.w * rcp.y;
+  }
+
+  vec2 wNorm = blendWeights / max(blendWeights.x + blendWeights.y, 1e-5);
+  vec3 colA = texture(uColorTex, uvA).rgb;
+  vec3 colB = texture(uColorTex, uvB).rgb;
+  fragColor = vec4(colA * wNorm.x + colB * wNorm.y, 1.0);
+}
+`;
