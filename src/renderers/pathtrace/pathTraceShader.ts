@@ -260,8 +260,9 @@ SurfaceMaterial fetchMaterial(uint matIdx, vec2 uv) {
   if (t2.z > 0.0 && t2.w > 0.0) {
     vec2 wrappedUv = fract(uv);
     vec2 atlasUv = t2.xy + wrappedUv * t2.zw;
+    // uAlbedoAtlasTex uses THREE.SRGBColorSpace (GL_SRGB8_ALPHA8), so GPU hardware
+    // already decodes sRGB -> linear on texture fetch; do NOT apply pow(2.2) again.
     vec3 texColor = texture(uAlbedoAtlasTex, atlasUv).rgb;
-    texColor = pow(max(texColor, vec3(0.0)), vec3(2.2));
     m.albedo *= texColor;
   }
 
