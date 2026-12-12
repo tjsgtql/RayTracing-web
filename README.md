@@ -17,3 +17,12 @@ Gemini Neon High 周额度消耗 3.5% （pro）
 Gemini Neon High 周额度消耗 6% （pro）
 总token：5.3M
 预估费用：3.33＄
+
+
+## 阶段三
+
+实现技术路线：WebGPU 混合光追
+
+Gemini Neon High 周额度消耗 10% （pro）
+总token：10.13M
+预估费用：5.74＄
