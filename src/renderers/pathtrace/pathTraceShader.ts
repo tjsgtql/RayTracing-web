@@ -30,16 +30,15 @@ uniform sampler2D uUvTex;
 uniform sampler2D uMatIndexTex;
 uniform sampler2D uMaterialsTex;
 uniform sampler2D uAlbedoAtlasTex;
-uniform sampler2D uPrevAccumTex;
 
 uniform mat4 uCameraWorldMatrix;
 uniform mat4 uCameraInvProjMatrix;
 uniform vec2 uResolution;
 uniform int uFrame;
-uniform int uSampleCount;
 uniform int uSamplesPerFrame;
 uniform int uMaxBounces;
 uniform int uRenderMode; // 0: Full, 1: RT Shadow, 2: RT AO, 3: RT GI Only, 4: Direct Only, 5: Albedo/Normal
+uniform bool uEnableJitter;
 
 uniform vec3 uLightPos;
 uniform vec3 uLightColor;
@@ -52,7 +51,14 @@ uniform float uEnvIntensity;
 uniform float uFireflyClamp;
 
 in vec2 vUv;
-out vec4 fragColor;
+
+// MRT Outputs:
+// 0: Demodulated irradiance (.rgb) + geometry hit flag (.a: 1 = geo, 0 = sky/light)
+// 1: World shading normal (.xyz) + linear ray hit distance (.w, -1 = background)
+// 2: Demodulation albedo (.rgb) + encoded material ID (.a)
+layout(location = 0) out vec4 outIrradiance;
+layout(location = 1) out vec4 outNormalDepth;
+layout(location = 2) out vec4 outAlbedo;
 
 // --- PCG Random Number Generator ---
 uint pcgHash(uint v) {
@@ -64,6 +70,23 @@ uint pcgHash(uint v) {
 float rand(inout uint seed) {
   seed = pcgHash(seed);
   return float(seed) * (1.0 / 4294967296.0);
+}
+
+// --- Spatio-Temporal Blue-Noise-like Low Discrepancy Sequence (IGN + R2) ---
+// Interleaved Gradient Noise (Jimenez 2014) pushes spatial error to high frequencies
+// so Atrous / SVGF filters clean it up 2-3x faster than white noise.
+float interleavedGradientNoise(vec2 pixelPos) {
+  vec3 magic = vec3(0.06711056, 0.00583715, 52.9829189);
+  return fract(magic.z * fract(dot(pixelPos, magic.xy)));
+}
+
+vec2 sampleBlueR2(vec2 pixelPos, int sampleIdx, int dimOffset) {
+  // Martin Roberts R2 quasirandom sequence constants
+  const vec2 r2 = vec2(0.7548776662466927, 0.5698402909980532);
+  float ign1 = interleavedGradientNoise(pixelPos + float(dimOffset) * vec2(17.0, 31.0));
+  float ign2 = interleavedGradientNoise(pixelPos + float(dimOffset) * vec2(43.0, 13.0) + vec2(5.588238, 11.17647));
+  float t = float(sampleIdx);
+  return fract(vec2(ign1, ign2) + r2 * t);
 }
 
 // --- Fast Any-Hit BVH Traversal for Shadow & AO Rays ---
@@ -154,14 +177,12 @@ void buildONB(vec3 n, out vec3 tangent, out vec3 bitangent) {
   bitangent = vec3(b, s + n.y * n.y * a, -n.y);
 }
 
-vec3 sampleCosineHemisphere(vec3 n, inout uint seed) {
-  float r1 = rand(seed);
-  float r2 = rand(seed);
-  float phi = 2.0 * PI * r1;
-  float r = sqrt(r2);
+vec3 sampleCosineHemisphereU(vec3 n, vec2 u) {
+  float phi = 2.0 * PI * u.x;
+  float r = sqrt(u.y);
   float x = r * cos(phi);
   float y = r * sin(phi);
-  float z = sqrt(max(0.0, 1.0 - r2));
+  float z = sqrt(max(0.0, 1.0 - u.y));
   vec3 t, b;
   buildONB(n, t, b);
   return normalize(t * x + b * y + n * z);
@@ -210,12 +231,10 @@ vec3 evalBRDF(vec3 N, vec3 V, vec3 L, vec3 albedo, float roughness, float metaln
   return diff + spec;
 }
 
-vec3 sampleGGXHalfVector(vec3 N, float alpha, inout uint seed) {
-  float u1 = rand(seed);
-  float u2 = rand(seed);
-  float phi = 2.0 * PI * u1;
+vec3 sampleGGXHalfVectorU(vec3 N, float alpha, vec2 u) {
+  float phi = 2.0 * PI * u.x;
   float a2 = alpha * alpha;
-  float cosTheta = sqrt(max(0.0, (1.0 - u2) / (1.0 + (a2 - 1.0) * u2)));
+  float cosTheta = sqrt(max(0.0, (1.0 - u.y) / (1.0 + (a2 - 1.0) * u.y)));
   float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
   vec3 t, b;
   buildONB(N, t, b);
@@ -242,12 +261,10 @@ SurfaceMaterial fetchMaterial(uint matIdx, vec2 uv) {
   m.emissive = t1.rgb;
   m.metalness = clamp(t1.a, 0.0, 1.0);
 
-  // Sample albedo texture atlas if material has a baseColor map
   if (t2.z > 0.0 && t2.w > 0.0) {
     vec2 wrappedUv = fract(uv);
     vec2 atlasUv = t2.xy + wrappedUv * t2.zw;
     vec3 texColor = texture(uAlbedoAtlasTex, atlasUv).rgb;
-    // Convert sRGB to linear
     texColor = pow(max(texColor, vec3(0.0)), vec3(2.2));
     m.albedo *= texColor;
   }
@@ -255,7 +272,7 @@ SurfaceMaterial fetchMaterial(uint matIdx, vec2 uv) {
   return m;
 }
 
-// --- Soft Environment Sky (for open front of room / exterior) ---
+// --- Soft Environment Sky ---
 vec3 evalEnvironment(vec3 dir) {
   float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
   vec3 sky = mix(vec3(0.04, 0.05, 0.07), vec3(0.14, 0.19, 0.28), t);
@@ -265,7 +282,7 @@ vec3 evalEnvironment(vec3 dir) {
 // --- Sample Main Spherical Area Light (Next Event Estimation) ---
 vec3 sampleMainLightDirect(
   vec3 hitPos, vec3 geomNormal, vec3 shadingNormal, vec3 viewDir,
-  SurfaceMaterial mat, inout uint seed, out float outVisibility
+  SurfaceMaterial mat, vec2 uSample, out float outVisibility
 ) {
   outVisibility = 0.0;
   vec3 toLight = uLightPos - hitPos;
@@ -273,7 +290,6 @@ vec3 sampleMainLightDirect(
   float dist = sqrt(dist2);
   float R = max(uLightRadius, 0.02);
 
-  // Radiance of spherical area light normalized so total flux stays constant across radius changes
   vec3 lightRadiance = (uLightColor * uLightIntensity) / (PI * R * R);
 
   vec3 lightDir;
@@ -281,7 +297,7 @@ vec3 sampleMainLightDirect(
   float maxRayDist;
 
   if (dist <= R * 1.01) {
-    lightDir = sampleCosineHemisphere(shadingNormal, seed);
+    lightDir = sampleCosineHemisphereU(shadingNormal, uSample);
     solidAngle = 2.0 * PI;
     maxRayDist = R;
   } else {
@@ -289,11 +305,9 @@ vec3 sampleMainLightDirect(
     float cosThetaMax = sqrt(max(0.0, 1.0 - sinThetaMax2));
     solidAngle = 2.0 * PI * (1.0 - cosThetaMax);
 
-    float r1 = rand(seed);
-    float r2 = rand(seed);
-    float cosTheta = 1.0 - r1 * (1.0 - cosThetaMax);
+    float cosTheta = 1.0 - uSample.x * (1.0 - cosThetaMax);
     float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
-    float phi = 2.0 * PI * r2;
+    float phi = 2.0 * PI * uSample.y;
 
     vec3 w = toLight / dist;
     vec3 u, v;
@@ -321,23 +335,40 @@ vec3 sampleMainLightDirect(
 }
 
 // --- Ray-Traced Ambient Occlusion Sample ---
-float traceAOSample(vec3 hitPos, vec3 geomNormal, vec3 shadingNormal, inout uint seed) {
-  vec3 aoDir = sampleCosineHemisphere(shadingNormal, seed);
+float traceAOSample(vec3 hitPos, vec3 geomNormal, vec3 shadingNormal, vec2 uSample) {
+  vec3 aoDir = sampleCosineHemisphereU(shadingNormal, uSample);
   if (dot(aoDir, geomNormal) <= 0.0) {
-    aoDir = sampleCosineHemisphere(geomNormal, seed);
+    aoDir = sampleCosineHemisphereU(geomNormal, uSample);
   }
   vec3 origin = hitPos + geomNormal * 0.0015;
   bool hit = bvhIntersectAnyHit(origin, aoDir, uAoRadius);
   return hit ? 0.0 : 1.0;
 }
 
-// --- Main Path Tracing Integrator ---
-vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
+// --- Main Path Tracing Integrator with Primary Hit G-Buffer Capture ---
+struct PrimaryGBuffer {
+  vec3 normal;
+  float depth;
+  vec3 demodAlbedo;
+  float matId;
+  float isGeometry;
+};
+
+vec3 tracePath(
+  vec3 rayOrigin, vec3 rayDir, vec2 pixelPos, int globalSampleIdx,
+  inout uint seed, out PrimaryGBuffer gbuf
+) {
+  gbuf.normal = vec3(0.0, 1.0, 0.0);
+  gbuf.depth = -1.0;
+  gbuf.demodAlbedo = vec3(1.0);
+  gbuf.matId = 0.0;
+  gbuf.isGeometry = 0.0;
+
   vec3 radiance = vec3(0.0);
   vec3 throughput = vec3(1.0);
   float R = max(uLightRadius, 0.02);
   vec3 lightRadiance = (uLightColor * uLightIntensity) / (PI * R * R);
-  bool prevWasSpecular = true; // Show direct light sphere on primary camera ray
+  bool prevWasSpecular = true;
 
   int maxBounces = (uRenderMode == 4) ? 1 : uMaxBounces;
 
@@ -358,11 +389,17 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
     bool hitLight = lightDist > 0.0 && (!hitGeo || lightDist < hitDist);
 
     if (hitLight) {
+      if (bounce == 0) {
+        gbuf.depth = lightDist;
+        gbuf.normal = normalize((rayOrigin + rayDir * lightDist) - uLightPos);
+        gbuf.isGeometry = 0.0;
+        gbuf.demodAlbedo = vec3(1.0);
+        gbuf.matId = 0.0;
+      }
       if (uRenderMode == 1 || uRenderMode == 2 || uRenderMode == 5) {
         return vec3(1.0);
       }
       if (uRenderMode == 3) {
-        // GI-only mode hides direct primary light hit
         if (bounce == 0) return vec3(0.0);
       }
       if (prevWasSpecular || bounce == 0) {
@@ -386,7 +423,7 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
     }
 
     vec3 hitPos = rayOrigin + rayDir * hitDist;
-    vec3 geomNormal = normalize(faceNormal); // Already oriented against rayDir by three-mesh-bvh
+    vec3 geomNormal = normalize(faceNormal);
 
     vec3 interpNormal = textureSampleBarycoord(uNormalTex, barycoord, faceIndices.xyz).xyz;
     vec3 shadingNormal = length(interpNormal) > 0.001 ? normalize(interpNormal) * side : geomNormal;
@@ -400,23 +437,35 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
 
     vec3 V = -rayDir;
 
-    // --- Diagnostic / Feature-Isolation Render Modes at Primary Hit ---
+    // Capture Primary Hit G-Buffer for SVGF & Demodulation
     if (bounce == 0) {
+      gbuf.normal = shadingNormal;
+      gbuf.depth = hitDist;
+      gbuf.matId = float(matIdx + 1u);
+      gbuf.isGeometry = 1.0;
+
+      // Only demodulate diffuse/rough surfaces in Full / GI / Direct modes.
+      // Smooth metallic surfaces reflect environment rather than being simply tinted by diffuse albedo.
+      bool canDemodulate =
+        (uRenderMode == 0 || uRenderMode == 3 || uRenderMode == 4) &&
+        !(mat.metalness > 0.7 && mat.roughness < 0.35);
+
+      gbuf.demodAlbedo = canDemodulate ? max(mat.albedo, vec3(0.04)) : vec3(1.0);
+
       if (uRenderMode == 5) {
-        // Split Albedo (left) / World Normal (right)
         return (vUv.x < 0.5) ? mat.albedo : (shadingNormal * 0.5 + 0.5);
       }
 
       if (uRenderMode == 2) {
-        // Pure RT Ambient Occlusion
-        float ao = traceAOSample(hitPos, geomNormal, shadingNormal, seed);
+        vec2 uAo = sampleBlueR2(pixelPos, globalSampleIdx, 1);
+        float ao = traceAOSample(hitPos, geomNormal, shadingNormal, uAo);
         return vec3(ao);
       }
 
       if (uRenderMode == 1) {
-        // Pure RT Soft Shadows (white clay + soft shadow visibility)
+        vec2 uLight = sampleBlueR2(pixelPos, globalSampleIdx, 0);
         float vis = 0.0;
-        sampleMainLightDirect(hitPos, geomNormal, shadingNormal, V, mat, seed, vis);
+        sampleMainLightDirect(hitPos, geomNormal, shadingNormal, V, mat, uLight, vis);
         vec3 toL = normalize(uLightPos - hitPos);
         float ndl = max(dot(shadingNormal, toL), 0.0);
         return vec3(vis * (0.25 + 0.75 * ndl));
@@ -428,27 +477,30 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
       radiance += throughput * mat.emissive;
     }
 
-    // Next Event Estimation (Direct Lighting + Physical Soft Shadow)
+    // Use blue-noise-like R2 samples on bounce 0 for clean SVGF input; PCG for deeper bounces
+    vec2 uLight = (bounce == 0)
+      ? sampleBlueR2(pixelPos, globalSampleIdx, 0)
+      : vec2(rand(seed), rand(seed));
+
     float shadowVis = 0.0;
     vec3 directContrib = sampleMainLightDirect(
-      hitPos, geomNormal, shadingNormal, V, mat, seed, shadowVis
+      hitPos, geomNormal, shadingNormal, V, mat, uLight, shadowVis
     );
 
     if (uRenderMode == 3) {
-      // RT GI Only: skip bounce 0 direct lighting, keep bounce >= 1 indirect lighting
       if (bounce >= 1) {
         radiance += throughput * directContrib;
       }
     } else {
       float aoFactor = 1.0;
       if (bounce == 0 && uAoBlend > 0.001) {
-        float aoSample = traceAOSample(hitPos, geomNormal, shadingNormal, seed);
+        vec2 uAo = sampleBlueR2(pixelPos, globalSampleIdx, 1);
+        float aoSample = traceAOSample(hitPos, geomNormal, shadingNormal, uAo);
         aoFactor = mix(1.0, aoSample, uAoBlend);
       }
       radiance += throughput * directContrib * aoFactor;
     }
 
-    // In Direct-Only mode, stop after primary direct shading
     if (uRenderMode == 4) {
       break;
     }
@@ -464,10 +516,12 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
 
     vec3 nextDir;
     float alpha = max(mat.roughness * mat.roughness, 0.002);
+    vec2 uBounce = (bounce == 0)
+      ? sampleBlueR2(pixelPos, globalSampleIdx, 2)
+      : vec2(rand(seed), rand(seed));
 
     if (rand(seed) < specProb) {
-      // GGX Specular bounce
-      vec3 H = sampleGGXHalfVector(shadingNormal, alpha, seed);
+      vec3 H = sampleGGXHalfVectorU(shadingNormal, alpha, uBounce);
       nextDir = reflect(-V, H);
       float NdotL = dot(shadingNormal, nextDir);
       if (NdotL <= 0.0 || dot(geomNormal, nextDir) <= 0.0) break;
@@ -477,13 +531,11 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
       vec3 Fh = fresnelSchlick(VdotH, F0);
       float G = geometrySmith(NdotV, NdotL, alpha);
 
-      // Weight = (F * G * VdotH) / (NdotV * NdotH * specProb)
       vec3 specWeight = (Fh * G * VdotH) / max(NdotV * NdotH * specProb, 1e-5);
       throughput *= min(specWeight, vec3(10.0));
       prevWasSpecular = mat.roughness < 0.15;
     } else {
-      // Cosine-weighted Lambertian diffuse bounce
-      nextDir = sampleCosineHemisphere(shadingNormal, seed);
+      nextDir = sampleCosineHemisphereU(shadingNormal, uBounce);
       if (dot(geomNormal, nextDir) <= 0.0) break;
 
       vec3 kD = (vec3(1.0) - F) * (1.0 - mat.metalness);
@@ -491,13 +543,12 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
       prevWasSpecular = false;
     }
 
-    // Optional artistic AO weighting on primary indirect bounce
     if (bounce == 0 && uAoBlend > 0.001 && uRenderMode == 0) {
-      float aoSample = traceAOSample(hitPos, geomNormal, shadingNormal, seed);
+      vec2 uAo = sampleBlueR2(pixelPos, globalSampleIdx, 3);
+      float aoSample = traceAOSample(hitPos, geomNormal, shadingNormal, uAo);
       throughput *= mix(1.0, aoSample, uAoBlend * 0.5);
     }
 
-    // Russian Roulette termination after 2nd bounce
     if (bounce >= 2) {
       float p = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
       if (rand(seed) > p) break;
@@ -508,7 +559,6 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
     rayDir = nextDir;
   }
 
-  // Firefly suppression
   float maxComp = max(radiance.r, max(radiance.g, radiance.b));
   if (maxComp > uFireflyClamp) {
     radiance *= uFireflyClamp / maxComp;
@@ -518,71 +568,46 @@ vec3 tracePath(vec3 rayOrigin, vec3 rayDir, inout uint seed) {
 }
 
 void main() {
-  uvec2 pixelCoord = uvec2(gl_FragCoord.xy);
+  vec2 pixelPos = floor(gl_FragCoord.xy);
+  uvec2 pixelCoord = uvec2(pixelPos);
   uint seed = pcgHash(
     pixelCoord.x + pixelCoord.y * 65537u + uint(uFrame) * 16777619u
   );
 
-  vec3 sampleSum = vec3(0.0);
+  vec3 radianceSum = vec3(0.0);
+  PrimaryGBuffer gbuf;
+  gbuf.normal = vec3(0.0, 1.0, 0.0);
+  gbuf.depth = -1.0;
+  gbuf.demodAlbedo = vec3(1.0);
+  gbuf.matId = 0.0;
+  gbuf.isGeometry = 0.0;
+
   int spp = max(uSamplesPerFrame, 1);
 
   for (int s = 0; s < 4; s++) {
     if (s >= spp) break;
 
-    vec2 jitter = vec2(rand(seed), rand(seed));
-    vec2 ndc = ((gl_FragCoord.xy + jitter - 0.5) / uResolution) * 2.0 - 1.0;
+    vec2 jitter = uEnableJitter ? vec2(rand(seed), rand(seed)) : vec2(0.5);
+    vec2 ndc = ((pixelPos + jitter) / uResolution) * 2.0 - 1.0;
 
     vec3 rayOrigin, rayDir;
     ndcToCameraRay(ndc, uCameraWorldMatrix, uCameraInvProjMatrix, rayOrigin, rayDir);
     rayDir = normalize(rayDir);
 
-    sampleSum += tracePath(rayOrigin, rayDir, seed);
+    PrimaryGBuffer sampleGbuf;
+    int globalSampleIdx = (uFrame - 1) * spp + s;
+    radianceSum += tracePath(rayOrigin, rayDir, pixelPos, globalSampleIdx, seed, sampleGbuf);
+
+    if (s == 0) {
+      gbuf = sampleGbuf;
+    }
   }
 
-  vec3 newColor = sampleSum / float(spp);
+  vec3 avgRadiance = radianceSum / float(spp);
+  vec3 demodIrradiance = avgRadiance / max(gbuf.demodAlbedo, vec3(0.001));
 
-  if (uSampleCount <= 1) {
-    fragColor = vec4(newColor, 1.0);
-  } else {
-    vec3 prevColor = texture(uPrevAccumTex, vUv).rgb;
-    float weight = 1.0 / float(uSampleCount);
-    fragColor = vec4(mix(prevColor, newColor, weight), 1.0);
-  }
-}
-`;
-
-export const displayFragmentShader = /* glsl */ `
-precision highp float;
-
-uniform sampler2D uAccumTex;
-uniform float uExposure;
-uniform bool uApplyToneMapping;
-
-in vec2 vUv;
-out vec4 fragColor;
-
-// ACES Filmic Tone Mapping (Narkowicz 2015)
-vec3 acesFilm(vec3 x) {
-  const float a = 2.51;
-  const float b = 0.03;
-  const float c = 2.43;
-  const float d = 0.59;
-  const float e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
-void main() {
-  vec3 color = texture(uAccumTex, vUv).rgb;
-
-  if (uApplyToneMapping) {
-    color *= uExposure;
-    color = acesFilm(color);
-  } else {
-    color = clamp(color, 0.0, 1.0);
-  }
-
-  // Linear to sRGB
-  color = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));
-  fragColor = vec4(color, 1.0);
+  outIrradiance = vec4(demodIrradiance, gbuf.isGeometry);
+  outNormalDepth = vec4(gbuf.normal, gbuf.depth);
+  outAlbedo = vec4(gbuf.demodAlbedo, gbuf.matId);
 }
 `;

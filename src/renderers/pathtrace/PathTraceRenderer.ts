@@ -2,10 +2,15 @@ import * as THREE from 'three';
 import { buildSceneBVH, PackedBVHScene } from '../../bvh/SceneBVHBuilder';
 import { MainLightConfig } from '../../scene/SceneManager';
 import {
-  displayFragmentShader,
   fullScreenVertexShader,
   pathTraceFragmentShader,
 } from './pathTraceShader';
+import {
+  svgfAtrousFragmentShader,
+  svgfDisplayFragmentShader,
+  svgfTemporalFragmentShader,
+  svgfVarianceInitFragmentShader,
+} from './svgfShaders';
 
 export type PathTraceRenderMode =
   | 'full'
@@ -36,6 +41,17 @@ export interface PathTraceConfig {
   envIntensity: number;
   exposure: number;
   fireflyClamp: number;
+  // SVGF Denoiser settings
+  enableSVGF: boolean;
+  atrousIterations: number;
+  phiColor: number;
+  phiNormal: number;
+  phiDepth: number;
+  temporalAlphaMin: number;
+  adaptiveConverge: boolean;
+  splitCompare: boolean;
+  splitPos: number;
+  showVariance: boolean;
 }
 
 export class PathTraceRenderer {
@@ -51,6 +67,17 @@ export class PathTraceRenderer {
     envIntensity: 0.45,
     exposure: 1.0,
     fireflyClamp: 20.0,
+    // SVGF defaults tuned for immediate clean output + crisp edges
+    enableSVGF: true,
+    atrousIterations: 4,
+    phiColor: 4.5,
+    phiNormal: 128.0,
+    phiDepth: 0.06,
+    temporalAlphaMin: 0.06,
+    adaptiveConverge: true,
+    splitCompare: false,
+    splitPos: 0.5,
+    showVariance: false,
   };
 
   private renderer: THREE.WebGLRenderer;
@@ -58,23 +85,48 @@ export class PathTraceRenderer {
 
   private quadCamera: THREE.OrthographicCamera;
   private traceScene: THREE.Scene;
+  private temporalScene: THREE.Scene;
+  private varianceScene: THREE.Scene;
+  private atrousScene: THREE.Scene;
   private displayScene: THREE.Scene;
+
   private traceMaterial: THREE.ShaderMaterial;
+  private temporalMaterial: THREE.ShaderMaterial;
+  private varianceMaterial: THREE.ShaderMaterial;
+  private atrousMaterial: THREE.ShaderMaterial;
   private displayMaterial: THREE.ShaderMaterial;
 
-  private accumTargets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
+  // Ping-pong MRT render targets
+  // gBufferTargets[i].textures = [rawIrradiance, normalDepth, albedoMatId]
+  private gBufferTargets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
+  // temporalTargets[i].textures = [colorVar, momentsHist]
+  private temporalTargets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
+  // Single-attachment ping-pong buffers for Variance Init + Atrous passes
+  private atrousTargets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
+
   private pingPongIndex = 0;
+  private lastDisplayColorTex: THREE.Texture;
 
   private frameCounter = 0;
   private sampleCount = 0;
-  private lastCameraMatrix = new THREE.Matrix4();
-  private lastProjMatrix = new THREE.Matrix4();
+  private needsHardReset = true;
+  private needsFilterRefresh = false;
+  private lightDirtyUntil = 0;
+
+  private lastCameraWorldMatrix = new THREE.Matrix4();
+  private lastCameraProjMatrix = new THREE.Matrix4();
+  private prevCameraWorldMatrix = new THREE.Matrix4();
+  private prevCameraInvProjMatrix = new THREE.Matrix4();
+  private prevViewProjMatrix = new THREE.Matrix4();
+  private tempViewMatrix = new THREE.Matrix4();
+
   private lastCameraMovedTime = 0;
   private isInteractiveRes = false;
 
   private rtWidth = 1;
   private rtHeight = 1;
   private floatTargetType: THREE.TextureDataType;
+  private displayFilter: THREE.MagnificationTextureFilter;
 
   private lightColorLinear = new THREE.Color();
 
@@ -83,15 +135,33 @@ export class PathTraceRenderer {
 
     const hasFloatRT = !!renderer.extensions.get('EXT_color_buffer_float');
     this.floatTargetType = hasFloatRT ? THREE.FloatType : THREE.HalfFloatType;
+    const hasFloatLinear =
+      this.floatTargetType === THREE.HalfFloatType
+        ? !!renderer.extensions.get('OES_texture_half_float_linear')
+        : !!renderer.extensions.get('OES_texture_float_linear');
+    this.displayFilter = hasFloatLinear ? THREE.LinearFilter : THREE.NearestFilter;
 
     this.quadCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     const quadGeo = new THREE.PlaneGeometry(2, 2);
 
-    this.accumTargets = [
-      this.createAccumTarget(2, 2),
-      this.createAccumTarget(2, 2),
+    this.gBufferTargets = [
+      this.createMultiTarget(2, 2, 3, THREE.NearestFilter),
+      this.createMultiTarget(2, 2, 3, THREE.NearestFilter),
     ];
 
+    this.temporalTargets = [
+      this.createMultiTarget(2, 2, 2, this.displayFilter),
+      this.createMultiTarget(2, 2, 2, this.displayFilter),
+    ];
+
+    this.atrousTargets = [
+      this.createSingleTarget(2, 2, this.displayFilter),
+      this.createSingleTarget(2, 2, this.displayFilter),
+    ];
+
+    this.lastDisplayColorTex = this.atrousTargets[0].texture;
+
+    // Pass 1: Path Tracing + MRT G-Buffer
     this.traceMaterial = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: fullScreenVertexShader,
@@ -105,16 +175,15 @@ export class PathTraceRenderer {
         uMatIndexTex: { value: null },
         uMaterialsTex: { value: null },
         uAlbedoAtlasTex: { value: null },
-        uPrevAccumTex: { value: null },
 
         uCameraWorldMatrix: { value: new THREE.Matrix4() },
         uCameraInvProjMatrix: { value: new THREE.Matrix4() },
         uResolution: { value: new THREE.Vector2(1, 1) },
         uFrame: { value: 0 },
-        uSampleCount: { value: 0 },
         uSamplesPerFrame: { value: 1 },
         uMaxBounces: { value: 4 },
         uRenderMode: { value: 0 },
+        uEnableJitter: { value: false },
 
         uLightPos: { value: new THREE.Vector3() },
         uLightColor: { value: new THREE.Vector3(1, 1, 1) },
@@ -128,34 +197,144 @@ export class PathTraceRenderer {
       },
     });
 
-    this.displayMaterial = new THREE.ShaderMaterial({
+    // Pass 2: SVGF Temporal Reprojection & Moments Accumulation
+    this.temporalMaterial = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: fullScreenVertexShader,
-      fragmentShader: displayFragmentShader,
+      fragmentShader: svgfTemporalFragmentShader,
       depthTest: false,
       depthWrite: false,
       uniforms: {
-        uAccumTex: { value: this.accumTargets[0].texture },
+        uRawIrradianceTex: { value: null },
+        uCurrNormalDepthTex: { value: null },
+        uCurrAlbedoTex: { value: null },
+        uPrevColorVarTex: { value: null },
+        uPrevMomentsHistTex: { value: null },
+        uPrevNormalDepthTex: { value: null },
+        uPrevAlbedoTex: { value: null },
+
+        uResolution: { value: new THREE.Vector2(1, 1) },
+        uCameraWorldMatrix: { value: new THREE.Matrix4() },
+        uCameraInvProjMatrix: { value: new THREE.Matrix4() },
+        uPrevCameraWorldMatrix: { value: new THREE.Matrix4() },
+        uPrevCameraInvProjMatrix: { value: new THREE.Matrix4() },
+        uPrevViewProjMatrix: { value: new THREE.Matrix4() },
+
+        uEnableSVGF: { value: true },
+        uResetHistory: { value: true },
+        uCameraMoving: { value: false },
+        uLightMoving: { value: false },
+        uTemporalAlphaMin: { value: 0.06 },
+        uMaxHistory: { value: 512.0 },
+      },
+    });
+
+    // Pass 3a: Spatial Variance Initialization for low-history disoccluded pixels
+    this.varianceMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: svgfVarianceInitFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uColorVarTex: { value: null },
+        uMomentsHistTex: { value: null },
+        uNormalDepthTex: { value: null },
+        uAlbedoTex: { value: null },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+        uPhiNormal: { value: 128.0 },
+        uPhiDepth: { value: 0.06 },
+      },
+    });
+
+    // Pass 3b: Variance-Guided Atrous Wavelet Spatial Filter
+    this.atrousMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: svgfAtrousFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uColorVarTex: { value: null },
+        uMomentsHistTex: { value: null },
+        uNormalDepthTex: { value: null },
+        uAlbedoTex: { value: null },
+        uResolution: { value: new THREE.Vector2(1, 1) },
+        uStepSize: { value: 1 },
+        uPhiColor: { value: 4.5 },
+        uPhiNormal: { value: 128.0 },
+        uPhiDepth: { value: 0.06 },
+        uAdaptiveConverge: { value: true },
+      },
+    });
+
+    // Pass 4: Remodulation + Split Compare + ACES Display
+    this.displayMaterial = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: fullScreenVertexShader,
+      fragmentShader: svgfDisplayFragmentShader,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: {
+        uDenoisedTex: { value: null },
+        uRawIrradianceTex: { value: null },
+        uAlbedoTex: { value: null },
+        uMomentsHistTex: { value: null },
         uExposure: { value: 1.0 },
         uApplyToneMapping: { value: true },
+        uSplitCompare: { value: false },
+        uSplitPos: { value: 0.5 },
+        uShowVariance: { value: false },
       },
     });
 
     this.traceScene = new THREE.Scene();
     this.traceScene.add(new THREE.Mesh(quadGeo, this.traceMaterial));
 
+    this.temporalScene = new THREE.Scene();
+    this.temporalScene.add(new THREE.Mesh(quadGeo, this.temporalMaterial));
+
+    this.varianceScene = new THREE.Scene();
+    this.varianceScene.add(new THREE.Mesh(quadGeo, this.varianceMaterial));
+
+    this.atrousScene = new THREE.Scene();
+    this.atrousScene.add(new THREE.Mesh(quadGeo, this.atrousMaterial));
+
     this.displayScene = new THREE.Scene();
     this.displayScene.add(new THREE.Mesh(quadGeo, this.displayMaterial));
   }
 
-  private createAccumTarget(width: number, height: number): THREE.WebGLRenderTarget {
+  private createMultiTarget(
+    width: number,
+    height: number,
+    count: number,
+    filter: THREE.MagnificationTextureFilter
+  ): THREE.WebGLRenderTarget {
+    return new THREE.WebGLRenderTarget(width, height, {
+      count,
+      type: this.floatTargetType,
+      format: THREE.RGBAFormat,
+      minFilter: filter,
+      magFilter: filter,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    });
+  }
+
+  private createSingleTarget(
+    width: number,
+    height: number,
+    filter: THREE.MagnificationTextureFilter
+  ): THREE.WebGLRenderTarget {
     return new THREE.WebGLRenderTarget(width, height, {
       type: this.floatTargetType,
       format: THREE.RGBAFormat,
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
+      minFilter: filter,
+      magFilter: filter,
       depthBuffer: false,
       stencilBuffer: false,
+      generateMipmaps: false,
     });
   }
 
@@ -173,14 +352,28 @@ export class PathTraceRenderer {
     u.uMaterialsTex.value = this.packedScene.materialsTex;
     u.uAlbedoAtlasTex.value = this.packedScene.albedoAtlasTex;
 
-    this.resetAccumulation();
+    this.resetAccumulation(false);
   }
 
-  public resetAccumulation(markInteractive = false): void {
+  /**
+   * Hard reset clears temporal history completely (used for BVH rebuild, mode switch, etc.).
+   * When lightOnly = true in SVGF mode, uses fast temporal decay instead of hard flicker reset.
+   */
+  public resetAccumulation(lightOnly = false): void {
+    if (lightOnly && this.config.enableSVGF) {
+      this.lightDirtyUntil = performance.now() + 220;
+      this.sampleCount = Math.min(this.sampleCount, 4);
+      return;
+    }
     this.sampleCount = 0;
-    if (markInteractive) {
+    this.needsHardReset = true;
+    if (lightOnly) {
       this.lastCameraMovedTime = performance.now();
     }
+  }
+
+  public invalidateFilter(): void {
+    this.needsFilterRefresh = true;
   }
 
   public getSampleCount(): number {
@@ -206,101 +399,219 @@ export class PathTraceRenderer {
 
     this.rtWidth = w;
     this.rtHeight = h;
-    this.accumTargets[0].setSize(w, h);
-    this.accumTargets[1].setSize(w, h);
+    this.gBufferTargets[0].setSize(w, h);
+    this.gBufferTargets[1].setSize(w, h);
+    this.temporalTargets[0].setSize(w, h);
+    this.temporalTargets[1].setSize(w, h);
+    this.atrousTargets[0].setSize(w, h);
+    this.atrousTargets[1].setSize(w, h);
     this.sampleCount = 0;
+    this.needsHardReset = true;
   }
 
   public render(
     camera: THREE.PerspectiveCamera,
     lightConfig: MainLightConfig,
-    forceInteractive = false
+    forceLightMoving = false
   ): void {
     if (!this.packedScene) return;
 
     camera.updateMatrixWorld();
 
-    // Detect camera movement
     const cameraMoved =
-      !this.lastCameraMatrix.equals(camera.matrixWorld) ||
-      !this.lastProjMatrix.equals(camera.projectionMatrix);
-
-    if (cameraMoved) {
-      this.lastCameraMatrix.copy(camera.matrixWorld);
-      this.lastProjMatrix.copy(camera.projectionMatrix);
-      this.lastCameraMovedTime = performance.now();
-      this.sampleCount = 0;
-    }
+      !this.lastCameraWorldMatrix.equals(camera.matrixWorld) ||
+      !this.lastCameraProjMatrix.equals(camera.projectionMatrix);
 
     const now = performance.now();
-    const recentlyInteracted = forceInteractive || now - this.lastCameraMovedTime < 140;
+    if (cameraMoved) {
+      this.lastCameraWorldMatrix.copy(camera.matrixWorld);
+      this.lastCameraProjMatrix.copy(camera.projectionMatrix);
+      this.lastCameraMovedTime = now;
+      if (!this.config.enableSVGF) {
+        this.sampleCount = 0;
+      } else {
+        // In SVGF mode, temporal reprojection keeps effective history alive across motion
+        this.sampleCount = Math.min(this.sampleCount, 24);
+      }
+    }
+
+    const isLightMoving = forceLightMoving || now < this.lightDirtyUntil;
+    const recentlyInteracted =
+      cameraMoved || isLightMoving || now - this.lastCameraMovedTime < 140;
 
     const drawSize = new THREE.Vector2();
     this.renderer.getDrawingBufferSize(drawSize);
 
-    const activeScale = recentlyInteracted
-      ? Math.min(this.config.renderScale, this.config.interactiveScale)
-      : this.config.renderScale;
+    // Keep stable resolution when SVGF is enabled so temporal history stays 100% intact across motion.
+    // Only use dynamic interactive downscaling when SVGF is disabled.
+    const activeScale = this.config.enableSVGF
+      ? this.config.renderScale
+      : recentlyInteracted
+        ? Math.min(this.config.renderScale, this.config.interactiveScale)
+        : this.config.renderScale;
 
-    if (this.isInteractiveRes && !recentlyInteracted) {
-      // Transitioning from interactive scale back to full renderScale -> reset to start clean convergence
+    if (!this.config.enableSVGF && this.isInteractiveRes && !recentlyInteracted) {
       this.sampleCount = 0;
+      this.needsHardReset = true;
     }
     this.isInteractiveRes = recentlyInteracted;
 
     this.ensureTargetSize(drawSize.x * activeScale, drawSize.y * activeScale);
 
-    // Only trace new samples if below maxSamples
-    const shouldTrace = this.sampleCount < this.config.maxSamples;
+    const modeInt = RENDER_MODE_TO_INT[this.config.renderMode];
+    const shouldDenoise = this.config.enableSVGF && modeInt !== 5;
+    const shouldTrace =
+      this.needsHardReset ||
+      this.needsFilterRefresh ||
+      cameraMoved ||
+      isLightMoving ||
+      this.sampleCount < this.config.maxSamples;
+
     if (shouldTrace) {
+      this.needsFilterRefresh = false;
       this.frameCounter++;
-      const sppThisFrame = recentlyInteracted ? 1 : this.config.samplesPerFrame;
-      this.sampleCount += 1;
+      const sppThisFrame =
+        !this.config.enableSVGF && recentlyInteracted
+          ? 1
+          : this.config.samplesPerFrame;
 
-      const readTarget = this.accumTargets[this.pingPongIndex];
-      const writeTarget = this.accumTargets[1 - this.pingPongIndex];
+      this.sampleCount = this.needsHardReset ? 1 : this.sampleCount + 1;
 
-      const u = this.traceMaterial.uniforms;
-      u.uPrevAccumTex.value = readTarget.texture;
-      u.uCameraWorldMatrix.value.copy(camera.matrixWorld);
-      u.uCameraInvProjMatrix.value.copy(camera.projectionMatrixInverse);
-      u.uResolution.value.set(this.rtWidth, this.rtHeight);
-      u.uFrame.value = this.frameCounter;
-      u.uSampleCount.value = this.sampleCount;
-      u.uSamplesPerFrame.value = sppThisFrame;
-      u.uMaxBounces.value = this.config.maxBounces;
-      u.uRenderMode.value = RENDER_MODE_TO_INT[this.config.renderMode];
+      const prevIdx = this.pingPongIndex;
+      const currIdx = 1 - this.pingPongIndex;
 
-      u.uLightPos.value.set(lightConfig.x, lightConfig.y, lightConfig.z);
+      const currGBuf = this.gBufferTargets[currIdx];
+      const prevGBuf = this.gBufferTargets[prevIdx];
+      const currTemp = this.temporalTargets[currIdx];
+      const prevTemp = this.temporalTargets[prevIdx];
+
+      // --- Pass 1: Path Tracing + MRT G-Buffer ---
+      const tu = this.traceMaterial.uniforms;
+      tu.uCameraWorldMatrix.value.copy(camera.matrixWorld);
+      tu.uCameraInvProjMatrix.value.copy(camera.projectionMatrixInverse);
+      tu.uResolution.value.set(this.rtWidth, this.rtHeight);
+      tu.uFrame.value = this.frameCounter;
+      tu.uSamplesPerFrame.value = sppThisFrame;
+      tu.uMaxBounces.value = this.config.maxBounces;
+      tu.uRenderMode.value = modeInt;
+      // Keep pixel centers fixed when SVGF is active so G-Buffer edges stay rock-solid for reprojection
+      tu.uEnableJitter.value = !shouldDenoise;
+
+      tu.uLightPos.value.set(lightConfig.x, lightConfig.y, lightConfig.z);
       this.lightColorLinear.set(lightConfig.color);
-      u.uLightColor.value.set(
+      tu.uLightColor.value.set(
         this.lightColorLinear.r,
         this.lightColorLinear.g,
         this.lightColorLinear.b
       );
-      u.uLightIntensity.value = lightConfig.intensity;
-      u.uLightRadius.value = lightConfig.radius;
+      tu.uLightIntensity.value = lightConfig.intensity;
+      tu.uLightRadius.value = lightConfig.radius;
 
-      u.uAoRadius.value = this.config.aoRadius;
-      u.uAoBlend.value = this.config.aoBlend;
-      u.uEnvIntensity.value = this.config.envIntensity;
-      u.uFireflyClamp.value = this.config.fireflyClamp;
+      tu.uAoRadius.value = this.config.aoRadius;
+      tu.uAoBlend.value = this.config.aoBlend;
+      tu.uEnvIntensity.value = this.config.envIntensity;
+      tu.uFireflyClamp.value = this.config.fireflyClamp;
 
-      this.renderer.setRenderTarget(writeTarget);
+      this.renderer.setRenderTarget(currGBuf);
       this.renderer.render(this.traceScene, this.quadCamera);
-      this.renderer.setRenderTarget(null);
 
-      this.pingPongIndex = 1 - this.pingPongIndex;
+      // --- Pass 2: SVGF Temporal Reprojection & Moments Accumulation ---
+      const smu = this.temporalMaterial.uniforms;
+      smu.uRawIrradianceTex.value = currGBuf.textures[0];
+      smu.uCurrNormalDepthTex.value = currGBuf.textures[1];
+      smu.uCurrAlbedoTex.value = currGBuf.textures[2];
+      smu.uPrevColorVarTex.value = prevTemp.textures[0];
+      smu.uPrevMomentsHistTex.value = prevTemp.textures[1];
+      smu.uPrevNormalDepthTex.value = prevGBuf.textures[1];
+      smu.uPrevAlbedoTex.value = prevGBuf.textures[2];
+
+      smu.uResolution.value.set(this.rtWidth, this.rtHeight);
+      smu.uCameraWorldMatrix.value.copy(camera.matrixWorld);
+      smu.uCameraInvProjMatrix.value.copy(camera.projectionMatrixInverse);
+      smu.uPrevCameraWorldMatrix.value.copy(this.prevCameraWorldMatrix);
+      smu.uPrevCameraInvProjMatrix.value.copy(this.prevCameraInvProjMatrix);
+      smu.uPrevViewProjMatrix.value.copy(this.prevViewProjMatrix);
+
+      smu.uEnableSVGF.value = shouldDenoise;
+      smu.uResetHistory.value = this.needsHardReset;
+      smu.uCameraMoving.value = cameraMoved;
+      smu.uLightMoving.value = isLightMoving;
+      smu.uTemporalAlphaMin.value = this.config.temporalAlphaMin;
+      smu.uMaxHistory.value = this.config.maxSamples;
+
+      this.renderer.setRenderTarget(currTemp);
+      this.renderer.render(this.temporalScene, this.quadCamera);
+
+      // --- Pass 3: Variance Init + Multi-Pass Atrous Wavelet Spatial Filter ---
+      if (shouldDenoise && this.config.atrousIterations > 0) {
+        // Pass 3a: Spatial variance estimation for low-history disoccluded pixels
+        const vu = this.varianceMaterial.uniforms;
+        vu.uColorVarTex.value = currTemp.textures[0];
+        vu.uMomentsHistTex.value = currTemp.textures[1];
+        vu.uNormalDepthTex.value = currGBuf.textures[1];
+        vu.uAlbedoTex.value = currGBuf.textures[2];
+        vu.uResolution.value.set(this.rtWidth, this.rtHeight);
+        vu.uPhiNormal.value = this.config.phiNormal;
+        vu.uPhiDepth.value = this.config.phiDepth;
+
+        this.renderer.setRenderTarget(this.atrousTargets[0]);
+        this.renderer.render(this.varianceScene, this.quadCamera);
+
+        // Pass 3b: Atrous wavelet iterations (step sizes 1, 2, 4, 8, 16)
+        const au = this.atrousMaterial.uniforms;
+        au.uMomentsHistTex.value = currTemp.textures[1];
+        au.uNormalDepthTex.value = currGBuf.textures[1];
+        au.uAlbedoTex.value = currGBuf.textures[2];
+        au.uResolution.value.set(this.rtWidth, this.rtHeight);
+        au.uPhiColor.value = this.config.phiColor;
+        au.uPhiNormal.value = this.config.phiNormal;
+        au.uPhiDepth.value = this.config.phiDepth;
+        au.uAdaptiveConverge.value = this.config.adaptiveConverge;
+
+        let readIdx = 0;
+        const iterations = Math.min(Math.max(Math.floor(this.config.atrousIterations), 1), 5);
+        for (let i = 0; i < iterations; i++) {
+          const writeIdx = 1 - readIdx;
+          au.uColorVarTex.value = this.atrousTargets[readIdx].texture;
+          au.uStepSize.value = 1 << i;
+
+          this.renderer.setRenderTarget(this.atrousTargets[writeIdx]);
+          this.renderer.render(this.atrousScene, this.quadCamera);
+          readIdx = writeIdx;
+        }
+        this.lastDisplayColorTex = this.atrousTargets[readIdx].texture;
+      } else {
+        this.lastDisplayColorTex = currTemp.textures[0];
+      }
+
+      // Save current camera matrices for next frame's temporal reprojection
+      this.prevCameraWorldMatrix.copy(camera.matrixWorld);
+      this.prevCameraInvProjMatrix.copy(camera.projectionMatrixInverse);
+      this.tempViewMatrix.copy(camera.matrixWorld).invert();
+      this.prevViewProjMatrix.multiplyMatrices(
+        camera.projectionMatrix,
+        this.tempViewMatrix
+      );
+
+      this.pingPongIndex = currIdx;
+      this.needsHardReset = false;
     }
 
-    // Display pass to canvas
-    const currentAccum = this.accumTargets[this.pingPongIndex];
-    const modeInt = RENDER_MODE_TO_INT[this.config.renderMode];
+    // --- Pass 4: Remodulation + Split Compare + ACES Tone Mapping ---
+    const activeGBuf = this.gBufferTargets[this.pingPongIndex];
+    const activeTemp = this.temporalTargets[this.pingPongIndex];
     const applyToneMap = modeInt === 0 || modeInt === 3 || modeInt === 4;
 
-    this.displayMaterial.uniforms.uAccumTex.value = currentAccum.texture;
-    this.displayMaterial.uniforms.uExposure.value = this.config.exposure;
-    this.displayMaterial.uniforms.uApplyToneMapping.value = applyToneMap;
+    const du = this.displayMaterial.uniforms;
+    du.uDenoisedTex.value = this.lastDisplayColorTex;
+    du.uRawIrradianceTex.value = activeGBuf.textures[0];
+    du.uAlbedoTex.value = activeGBuf.textures[2];
+    du.uMomentsHistTex.value = activeTemp.textures[1];
+    du.uExposure.value = this.config.exposure;
+    du.uApplyToneMapping.value = applyToneMap;
+    du.uSplitCompare.value = this.config.splitCompare && shouldDenoise;
+    du.uSplitPos.value = this.config.splitPos;
+    du.uShowVariance.value = this.config.showVariance && shouldDenoise;
 
     this.renderer.setRenderTarget(null);
     this.renderer.render(this.displayScene, this.quadCamera);
@@ -308,9 +619,16 @@ export class PathTraceRenderer {
 
   public dispose(): void {
     this.packedScene?.dispose();
-    this.accumTargets[0].dispose();
-    this.accumTargets[1].dispose();
+    this.gBufferTargets[0].dispose();
+    this.gBufferTargets[1].dispose();
+    this.temporalTargets[0].dispose();
+    this.temporalTargets[1].dispose();
+    this.atrousTargets[0].dispose();
+    this.atrousTargets[1].dispose();
     this.traceMaterial.dispose();
+    this.temporalMaterial.dispose();
+    this.varianceMaterial.dispose();
+    this.atrousMaterial.dispose();
     this.displayMaterial.dispose();
   }
 }

@@ -1,0 +1,556 @@
+// Shared camera ray & world position reconstruction matching three-mesh-bvh's ndcToCameraRay
+const reconstructWorldPosGLSL = /* glsl */ `
+float svgfLuminance(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 reconstructWorldPos(
+  vec2 pixelCenter, vec2 resolution, mat4 cameraWorld, mat4 invProj, float hitDist
+) {
+  vec2 ndc = (pixelCenter / resolution) * 2.0 - 1.0;
+
+  vec4 lookDir = cameraWorld * vec4(0.0, 0.0, -1.0, 0.0);
+  vec4 nearVec = invProj * vec4(0.0, 0.0, -1.0, 1.0);
+  float nearDist = abs(nearVec.z / nearVec.w);
+
+  vec4 origin = cameraWorld * vec4(0.0, 0.0, 0.0, 1.0);
+  vec4 direction = invProj * vec4(ndc, 0.5, 1.0);
+  direction /= direction.w;
+  direction = cameraWorld * direction - origin;
+
+  origin.xyz += direction.xyz * nearDist / dot(direction, lookDir);
+  vec3 rayDir = normalize(direction.xyz);
+
+  return origin.xyz + rayDir * hitDist;
+}
+`;
+
+/**
+ * Pass 2: SVGF Temporal Reprojection & Moments Accumulation
+ * MRT outputs:
+ *   location 0 (outColorVar):    vec4(accumIrradiance.rgb, variance)
+ *   location 1 (outMomentsHist): vec4(moment1, moment2, historyLength, isGeometry)
+ */
+export const svgfTemporalFragmentShader = /* glsl */ `
+precision highp float;
+precision highp int;
+
+uniform sampler2D uRawIrradianceTex;
+uniform sampler2D uCurrNormalDepthTex;
+uniform sampler2D uCurrAlbedoTex;
+
+uniform sampler2D uPrevColorVarTex;
+uniform sampler2D uPrevMomentsHistTex;
+uniform sampler2D uPrevNormalDepthTex;
+uniform sampler2D uPrevAlbedoTex;
+
+uniform vec2 uResolution;
+uniform mat4 uCameraWorldMatrix;
+uniform mat4 uCameraInvProjMatrix;
+uniform mat4 uPrevCameraWorldMatrix;
+uniform mat4 uPrevCameraInvProjMatrix;
+uniform mat4 uPrevViewProjMatrix;
+
+uniform bool uEnableSVGF;
+uniform bool uResetHistory;
+uniform bool uCameraMoving;
+uniform bool uLightMoving;
+uniform float uTemporalAlphaMin;
+uniform float uMaxHistory;
+
+in vec2 vUv;
+
+layout(location = 0) out vec4 outColorVar;
+layout(location = 1) out vec4 outMomentsHist;
+
+${reconstructWorldPosGLSL}
+
+bool isReprojectionValid(
+  ivec2 tapCoord, ivec2 resInt,
+  vec3 currWorldPos, vec3 currNormal, float currDepth, float currMatId,
+  out vec3 prevColor, out vec2 prevMoments, out float prevHistLen
+) {
+  prevColor = vec3(0.0);
+  prevMoments = vec2(0.0);
+  prevHistLen = 0.0;
+
+  if (tapCoord.x < 0 || tapCoord.y < 0 || tapCoord.x >= resInt.x || tapCoord.y >= resInt.y) {
+    return false;
+  }
+
+  vec4 prevND = texelFetch(uPrevNormalDepthTex, tapCoord, 0);
+  float prevDepth = prevND.w;
+  if (prevDepth <= 0.0) return false;
+
+  vec4 prevAlbedoMat = texelFetch(uPrevAlbedoTex, tapCoord, 0);
+  if (abs(prevAlbedoMat.a - currMatId) > 0.5) return false;
+
+  vec3 prevNormal = prevND.xyz;
+  if (dot(currNormal, prevNormal) < 0.88) return false;
+
+  vec3 prevWorldPos = reconstructWorldPos(
+    vec2(tapCoord) + 0.5, uResolution, uPrevCameraWorldMatrix, uPrevCameraInvProjMatrix, prevDepth
+  );
+
+  vec3 delta = currWorldPos - prevWorldPos;
+  float dist3d = length(delta);
+  float planeDist = abs(dot(delta, currNormal));
+
+  float distThresh = max(0.08, 0.035 * currDepth);
+  float planeThresh = max(0.025, 0.015 * currDepth);
+  if (dist3d > distThresh || planeDist > planeThresh) {
+    return false;
+  }
+
+  vec4 prevCV = texelFetch(uPrevColorVarTex, tapCoord, 0);
+  vec4 prevMH = texelFetch(uPrevMomentsHistTex, tapCoord, 0);
+  if (prevMH.z <= 0.5) return false;
+
+  prevColor = prevCV.rgb;
+  prevMoments = prevMH.xy;
+  prevHistLen = prevMH.z;
+  return true;
+}
+
+void main() {
+  ivec2 pixel = ivec2(floor(gl_FragCoord.xy));
+  ivec2 resInt = ivec2(uResolution);
+
+  vec4 rawIrr = texelFetch(uRawIrradianceTex, pixel, 0);
+  vec4 currND = texelFetch(uCurrNormalDepthTex, pixel, 0);
+  vec4 currAlbedo = texelFetch(uCurrAlbedoTex, pixel, 0);
+
+  vec3 currColor = rawIrr.rgb;
+  float isGeo = rawIrr.a;
+  float currDepth = currND.w;
+  vec3 currNormal = currND.xyz;
+  float currMatId = currAlbedo.a;
+
+  float currLum = svgfLuminance(currColor);
+  vec2 currMoments = vec2(currLum, currLum * currLum);
+
+  // Full reset (BVH rebuild, mode switch, resolution change, or non-SVGF movement)
+  if (uResetHistory) {
+    outColorVar = vec4(currColor, 0.0);
+    outMomentsHist = vec4(currMoments, 1.0, isGeo);
+    return;
+  }
+
+  // Non-SVGF pure progressive accumulation path
+  if (!uEnableSVGF) {
+    if (uCameraMoving || uLightMoving) {
+      outColorVar = vec4(currColor, 0.0);
+      outMomentsHist = vec4(currMoments, 1.0, isGeo);
+      return;
+    }
+    vec4 prevCV = texelFetch(uPrevColorVarTex, pixel, 0);
+    vec4 prevMH = texelFetch(uPrevMomentsHistTex, pixel, 0);
+    float histLen = min(prevMH.z + 1.0, uMaxHistory);
+    float alpha = 1.0 / histLen;
+    vec3 accum = mix(prevCV.rgb, currColor, alpha);
+    vec2 moments = mix(prevMH.xy, currMoments, alpha);
+    float variance = max(0.0, moments.y - moments.x * moments.x);
+    outColorVar = vec4(accum, variance);
+    outMomentsHist = vec4(moments, histLen, isGeo);
+    return;
+  }
+
+  // Background / direct light sphere: pass through cleanly without ghosting
+  if (isGeo < 0.5 || currDepth <= 0.0) {
+    outColorVar = vec4(currColor, 0.0);
+    outMomentsHist = vec4(currMoments, 1.0, 0.0);
+    return;
+  }
+
+  // --- SVGF Temporal Reprojection via exact 3D world position ---
+  vec3 currWorldPos = reconstructWorldPos(
+    vec2(pixel) + 0.5, uResolution, uCameraWorldMatrix, uCameraInvProjMatrix, currDepth
+  );
+
+  vec4 prevClip = uPrevViewProjMatrix * vec4(currWorldPos, 1.0);
+  bool inFront = prevClip.w > 0.0;
+  vec2 prevUv = inFront ? ((prevClip.xy / prevClip.w) * 0.5 + 0.5) : vec2(-1.0);
+
+  vec3 histColor = vec3(0.0);
+  vec2 histMoments = vec2(0.0);
+  float histLen = 0.0;
+  bool valid = false;
+
+  if (inFront && prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0) {
+    vec2 prevPixel = prevUv * uResolution - 0.5;
+    ivec2 baseTap = ivec2(floor(prevPixel));
+    vec2 frac = fract(prevPixel);
+
+    float w[4];
+    w[0] = (1.0 - frac.x) * (1.0 - frac.y);
+    w[1] = frac.x * (1.0 - frac.y);
+    w[2] = (1.0 - frac.x) * frac.y;
+    w[3] = frac.x * frac.y;
+
+    ivec2 offsets[4];
+    offsets[0] = ivec2(0, 0);
+    offsets[1] = ivec2(1, 0);
+    offsets[2] = ivec2(0, 1);
+    offsets[3] = ivec2(1, 1);
+
+    float sumW = 0.0;
+    for (int i = 0; i < 4; i++) {
+      vec3 c;
+      vec2 m;
+      float h;
+      if (isReprojectionValid(
+        baseTap + offsets[i], resInt, currWorldPos, currNormal, currDepth, currMatId, c, m, h
+      )) {
+        histColor += c * w[i];
+        histMoments += m * w[i];
+        histLen += h * w[i];
+        sumW += w[i];
+      }
+    }
+
+    if (sumW > 0.01) {
+      histColor /= sumW;
+      histMoments /= sumW;
+      histLen /= sumW;
+      valid = true;
+    } else {
+      // 3x3 cross fallback for slight subpixel edge misses
+      ivec2 centerTap = ivec2(round(prevPixel));
+      float fbSumW = 0.0;
+      for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+          vec3 c;
+          vec2 m;
+          float h;
+          if (isReprojectionValid(
+            centerTap + ivec2(dx, dy), resInt, currWorldPos, currNormal, currDepth, currMatId, c, m, h
+          )) {
+            histColor += c;
+            histMoments += m;
+            histLen += h;
+            fbSumW += 1.0;
+          }
+        }
+      }
+      if (fbSumW > 0.0) {
+        histColor /= fbSumW;
+        histMoments /= fbSumW;
+        histLen /= fbSumW;
+        valid = true;
+      }
+    }
+  }
+
+  if (valid) {
+    float maxHist = uMaxHistory;
+    float minAlpha = 0.0;
+
+    if (uLightMoving) {
+      // Fast lag-free response while dragging light or changing light parameters
+      maxHist = 6.0;
+      minAlpha = 0.25;
+    } else if (uCameraMoving) {
+      // Smooth temporal sliding window during camera orbit/pan
+      maxHist = 32.0;
+      minAlpha = uTemporalAlphaMin;
+    }
+
+    float newHistLen = min(histLen + 1.0, maxHist);
+    float alpha = max(1.0 / newHistLen, minAlpha);
+    float momentsAlpha = max(alpha, uLightMoving ? 0.35 : 0.2);
+
+    vec3 outColor = mix(histColor, currColor, alpha);
+    vec2 outMoments = mix(histMoments, currMoments, momentsAlpha);
+    float variance = max(0.0, outMoments.y - outMoments.x * outMoments.x);
+
+    outColorVar = vec4(outColor, variance);
+    outMomentsHist = vec4(outMoments, newHistLen, isGeo);
+  } else {
+    // Disoccluded pixel: reset history length to 1 so spatial variance init kicks in
+    outColorVar = vec4(currColor, 0.0);
+    outMomentsHist = vec4(currMoments, 1.0, isGeo);
+  }
+}
+`;
+
+/**
+ * Pass 3a: Spatial Variance Estimation for newly disoccluded pixels (historyLen < 4).
+ * Computes bilateral 5x5 spatial moments so the first Atrous pass has an accurate variance guide.
+ */
+export const svgfVarianceInitFragmentShader = /* glsl */ `
+precision highp float;
+precision highp int;
+
+uniform sampler2D uColorVarTex;
+uniform sampler2D uMomentsHistTex;
+uniform sampler2D uNormalDepthTex;
+uniform sampler2D uAlbedoTex;
+uniform vec2 uResolution;
+uniform float uPhiNormal;
+uniform float uPhiDepth;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+float svgfLuminance(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+  ivec2 pixel = ivec2(floor(gl_FragCoord.xy));
+  ivec2 resInt = ivec2(uResolution);
+
+  vec4 centerCV = texelFetch(uColorVarTex, pixel, 0);
+  vec4 centerMH = texelFetch(uMomentsHistTex, pixel, 0);
+  float histLen = centerMH.z;
+  float isGeo = centerMH.w;
+
+  // Sufficient temporal history or background -> pass through directly
+  if (isGeo < 0.5 || histLen >= 4.0) {
+    fragColor = centerCV;
+    return;
+  }
+
+  vec4 centerND = texelFetch(uNormalDepthTex, pixel, 0);
+  vec3 centerN = centerND.xyz;
+  float centerD = centerND.w;
+  float centerMat = texelFetch(uAlbedoTex, pixel, 0).a;
+
+  if (centerD <= 0.0) {
+    fragColor = centerCV;
+    return;
+  }
+
+  vec3 sumColor = vec3(0.0);
+  vec2 sumMoments = vec2(0.0);
+  float sumW = 0.0;
+
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      ivec2 q = pixel + ivec2(dx, dy);
+      if (q.x < 0 || q.y < 0 || q.x >= resInt.x || q.y >= resInt.y) continue;
+
+      vec4 qND = texelFetch(uNormalDepthTex, q, 0);
+      if (qND.w <= 0.0) continue;
+
+      float qMat = texelFetch(uAlbedoTex, q, 0).a;
+      float wMat = abs(qMat - centerMat) < 0.5 ? 1.0 : 0.05;
+
+      float wN = pow(max(0.0, dot(centerN, qND.xyz)), uPhiNormal);
+      float depthDiff = abs(centerD - qND.w);
+      float wZ = exp(-depthDiff / (uPhiDepth * max(centerD, 0.25) * 2.0 + 1e-4));
+
+      float w = wN * wZ * wMat;
+      vec3 qCol = texelFetch(uColorVarTex, q, 0).rgb;
+      float qLum = svgfLuminance(qCol);
+
+      sumColor += qCol * w;
+      sumMoments += vec2(qLum, qLum * qLum) * w;
+      sumW += w;
+    }
+  }
+
+  if (sumW > 1e-4) {
+    sumColor /= sumW;
+    sumMoments /= sumW;
+    float spatialVar = max(0.0, sumMoments.y - sumMoments.x * sumMoments.x);
+    // Boost spatial variance slightly for very low history so Atrous cleans aggressively
+    spatialVar *= (4.0 / max(histLen, 1.0));
+    fragColor = vec4(sumColor, spatialVar);
+  } else {
+    fragColor = centerCV;
+  }
+}
+`;
+
+/**
+ * Pass 3b: Variance-Guided Atrous Wavelet Spatial Filter (3x3 kernel, expanding stepSize = 1,2,4,8,16)
+ */
+export const svgfAtrousFragmentShader = /* glsl */ `
+precision highp float;
+precision highp int;
+
+uniform sampler2D uColorVarTex;
+uniform sampler2D uMomentsHistTex;
+uniform sampler2D uNormalDepthTex;
+uniform sampler2D uAlbedoTex;
+
+uniform vec2 uResolution;
+uniform int uStepSize;
+uniform float uPhiColor;
+uniform float uPhiNormal;
+uniform float uPhiDepth;
+uniform bool uAdaptiveConverge;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+float svgfLuminance(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// 3x3 Gaussian pre-filter on variance (per SVGF paper section 4.3)
+float computeFilteredVariance(ivec2 center, ivec2 resInt) {
+  const float k[3] = float[3](0.25, 0.5, 0.25);
+  float sum = 0.0;
+  float wSum = 0.0;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      ivec2 p = clamp(center + ivec2(dx, dy), ivec2(0), resInt - 1);
+      float w = k[dx + 1] * k[dy + 1];
+      sum += texelFetch(uColorVarTex, p, 0).a * w;
+      wSum += w;
+    }
+  }
+  return max(sum / max(wSum, 1e-5), 0.0);
+}
+
+void main() {
+  ivec2 pixel = ivec2(floor(gl_FragCoord.xy));
+  ivec2 resInt = ivec2(uResolution);
+
+  vec4 centerCV = texelFetch(uColorVarTex, pixel, 0);
+  vec4 centerMH = texelFetch(uMomentsHistTex, pixel, 0);
+  float histLen = centerMH.z;
+  float isGeo = centerMH.w;
+
+  if (isGeo < 0.5) {
+    fragColor = centerCV;
+    return;
+  }
+
+  vec4 centerND = texelFetch(uNormalDepthTex, pixel, 0);
+  vec3 centerN = centerND.xyz;
+  float centerD = centerND.w;
+  if (centerD <= 0.0) {
+    fragColor = centerCV;
+    return;
+  }
+
+  float centerMat = texelFetch(uAlbedoTex, pixel, 0).a;
+  float centerLum = svgfLuminance(centerCV.rgb);
+  float filteredVar = computeFilteredVariance(pixel, resInt);
+
+  // Adaptive convergence: gradually tighten color edge-stopping at high sample counts
+  // so static renders remain razor-sharp and converge to unbiased path-traced ground truth.
+  float convergeFactor = 1.0;
+  if (uAdaptiveConverge && histLen > 24.0) {
+    convergeFactor = clamp(24.0 / histLen, 0.12, 1.0);
+  }
+
+  float sigmaL = max(uPhiColor * sqrt(filteredVar) * convergeFactor, 1e-4);
+  float depthScale = uPhiDepth * max(centerD, 0.25) * float(uStepSize) + 1e-4;
+
+  // 3x3 Atrous wavelet kernel weights (sum = 1.0, center = 0.25)
+  const float kernel[3] = float[3](0.25, 0.5, 0.25);
+
+  float centerKW = kernel[1] * kernel[1];
+  vec3 sumColor = centerCV.rgb * centerKW;
+  float sumVar = centerCV.a * centerKW * centerKW;
+  float sumW = centerKW;
+
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) continue;
+
+      ivec2 q = pixel + ivec2(dx, dy) * uStepSize;
+      if (q.x < 0 || q.y < 0 || q.x >= resInt.x || q.y >= resInt.y) continue;
+
+      vec4 qMH = texelFetch(uMomentsHistTex, q, 0);
+      if (qMH.w < 0.5) continue;
+
+      vec4 qND = texelFetch(uNormalDepthTex, q, 0);
+      if (qND.w <= 0.0) continue;
+
+      vec4 qCV = texelFetch(uColorVarTex, q, 0);
+      float qMat = texelFetch(uAlbedoTex, q, 0).a;
+
+      // Edge-stopping weights: Normal + Depth + Variance-guided Luminance + Material soft guard
+      float wN = pow(max(0.0, dot(centerN, qND.xyz)), uPhiNormal);
+      float wZ = exp(-abs(centerD - qND.w) / depthScale);
+      float wL = exp(-abs(centerLum - svgfLuminance(qCV.rgb)) / sigmaL);
+      float wMat = abs(qMat - centerMat) < 0.5 ? 1.0 : 0.25;
+
+      float kW = kernel[dx + 1] * kernel[dy + 1];
+      float weight = kW * wN * wZ * wL * wMat;
+
+      sumColor += qCV.rgb * weight;
+      sumVar += qCV.a * weight * weight;
+      sumW += weight;
+    }
+  }
+
+  float invW = 1.0 / max(sumW, 1e-5);
+  fragColor = vec4(sumColor * invW, sumVar * invW * invW);
+}
+`;
+
+/**
+ * Pass 4: Albedo Remodulation + Optional Split-Screen Comparison + ACES Tone Mapping + sRGB
+ */
+export const svgfDisplayFragmentShader = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uDenoisedTex;
+uniform sampler2D uRawIrradianceTex;
+uniform sampler2D uAlbedoTex;
+uniform sampler2D uMomentsHistTex;
+
+uniform float uExposure;
+uniform bool uApplyToneMapping;
+uniform bool uSplitCompare;
+uniform float uSplitPos;
+uniform bool uShowVariance;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+vec3 acesFilm(vec3 x) {
+  const float a = 2.51;
+  const float b = 0.03;
+  const float c = 2.43;
+  const float d = 0.59;
+  const float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 postProcess(vec3 linearColor) {
+  if (uApplyToneMapping) {
+    linearColor *= uExposure;
+    linearColor = acesFilm(linearColor);
+  } else {
+    linearColor = clamp(linearColor, 0.0, 1.0);
+  }
+  return pow(max(linearColor, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+void main() {
+  vec4 denoisedCV = texture(uDenoisedTex, vUv);
+  vec3 albedo = texture(uAlbedoTex, vUv).rgb;
+
+  if (uShowVariance) {
+    // Visualize variance heatmap (useful for inspecting SVGF guide)
+    float v = sqrt(max(denoisedCV.a, 0.0)) * 2.0;
+    vec3 heat = clamp(vec3(v * 2.0, v * 0.9, 1.0 - v), 0.0, 1.0);
+    fragColor = vec4(heat, 1.0);
+    return;
+  }
+
+  vec3 irr = denoisedCV.rgb;
+  if (uSplitCompare && vUv.x > uSplitPos) {
+    irr = texture(uRawIrradianceTex, vUv).rgb;
+  }
+
+  vec3 finalRgb = postProcess(irr * albedo);
+
+  // Draw crisp split-screen divider line
+  if (uSplitCompare) {
+    float distToLine = abs(vUv.x - uSplitPos);
+    if (distToLine < 0.0018) {
+      finalRgb = vec3(0.95, 0.98, 1.0);
+    }
+  }
+
+  fragColor = vec4(finalRgb, 1.0);
+}
+`;

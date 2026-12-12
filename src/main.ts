@@ -233,6 +233,48 @@ class App {
     );
     ptFolder.open();
 
+    // --- SVGF Real-Time Denoiser Controls ---
+    const svgfFolder = this.gui.addFolder('SVGF 实时降噪 (Denoiser)');
+    this.ptControllers.push(
+      svgfFolder
+        .add(ptCfg, 'enableSVGF')
+        .name('开启 SVGF 降噪')
+        .onChange(() => this.pathTraceRenderer.resetAccumulation(false)),
+      svgfFolder
+        .add(ptCfg, 'splitCompare')
+        .name('分屏对比 (左降噪/右原始)'),
+      svgfFolder
+        .add(ptCfg, 'splitPos', 0.05, 0.95, 0.01)
+        .name('分屏线位置'),
+      svgfFolder
+        .add(ptCfg, 'atrousIterations', 1, 5, 1)
+        .name('À-Trous 迭代轮数')
+        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
+      svgfFolder
+        .add(ptCfg, 'phiColor', 0.5, 12.0, 0.1)
+        .name('方差亮度阈值 (φ_l)')
+        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
+      svgfFolder
+        .add(ptCfg, 'phiNormal', 16, 256, 4)
+        .name('法线边缘保护 (φ_n)')
+        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
+      svgfFolder
+        .add(ptCfg, 'phiDepth', 0.01, 0.25, 0.005)
+        .name('深度边缘保护 (φ_z)')
+        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
+      svgfFolder
+        .add(ptCfg, 'temporalAlphaMin', 0.02, 0.25, 0.01)
+        .name('移动历史权重下限'),
+      svgfFolder
+        .add(ptCfg, 'adaptiveConverge')
+        .name('静止自适应锐化收敛')
+        .onChange(() => this.pathTraceRenderer.invalidateFilter()),
+      svgfFolder
+        .add(ptCfg, 'showVariance')
+        .name('显示方差引导图 (Debug)')
+    );
+    svgfFolder.open();
+
     // --- Main Light Controls ---
     const lightFolder = this.gui.addFolder('主光源 (Main Light)');
     const cfg = this.sceneManager.lightConfig;
@@ -492,12 +534,13 @@ class App {
 
     if (usePathTrace) {
       const ptRes = this.pathTraceRenderer.getActiveResolution();
+      const prefix = this.pathTraceRenderer.config.enableSVGF ? 'SVGF' : 'PT';
       const modeLabelMap: Record<PathTraceRenderMode, string> = {
-        full: 'PT · FULL',
-        rt_shadow: 'PT · SHADOW',
-        rt_ao: 'PT · AO',
-        rt_gi: 'PT · GI',
-        direct_only: 'PT · DIRECT',
+        full: `${prefix} · FULL`,
+        rt_shadow: `${prefix} · SHADOW`,
+        rt_ao: `${prefix} · AO`,
+        rt_gi: `${prefix} · GI`,
+        direct_only: `${prefix} · DIRECT`,
         albedo_normal: 'PT · DEBUG',
       };
       this.perfHud.update({
