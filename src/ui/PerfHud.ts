@@ -1,12 +1,12 @@
 export interface PerfStats {
   mode: string;
-  isPathTrace: boolean;
+  badgeStyle: 'raster' | 'pathtrace' | 'hybrid';
   width: number;
   height: number;
   triangles: number;
-  drawCalls: number;
+  drawCalls: string | number;
   geometries: number;
-  samples: number | null;
+  samples: string | number | null;
   bvhBuildMs: number | null;
 }
 
@@ -74,9 +74,16 @@ export class PerfHud {
         stats.bvhBuildMs !== null ? `${stats.bvhBuildMs.toFixed(1)} ms` : '--';
     }
 
-    this.sppEl.textContent = stats.samples !== null ? `${stats.samples} spp` : '--';
+    if (typeof stats.samples === 'number') {
+      this.sppEl.textContent = `${stats.samples} spp`;
+    } else if (typeof stats.samples === 'string') {
+      this.sppEl.textContent = stats.samples;
+    } else {
+      this.sppEl.textContent = '--';
+    }
     this.badgeEl.textContent = stats.mode;
-    this.badgeEl.classList.toggle('pathtrace', stats.isPathTrace);
+    this.badgeEl.classList.toggle('pathtrace', stats.badgeStyle === 'pathtrace');
+    this.badgeEl.classList.toggle('hybrid', stats.badgeStyle === 'hybrid');
   }
 
   private formatNumber(n: number): string {

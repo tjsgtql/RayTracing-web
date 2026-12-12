@@ -1,0 +1,615 @@
+/**
+ * WebGPU Hybrid Ray Tracing Compute Shaders
+ * Contains 4 independent compute entry points sharing the same BVH & PBR core:
+ *   - traceShadows  : Full-res RT Soft Shadows (area light NEE + BVH any-hit)
+ *   - traceAO       : Full-res RT Ambient Occlusion (cosine hemisphere + BVH any-hit)
+ *   - traceGI       : Full or Half-res RT Global Illumination (1-2 bounce diffuse indirect)
+ *   - traceSpecular : Full or Half-res RT Glossy/Mirror Reflections (GGX importance sampling)
+ */
+export const raytraceComputeWGSL = /* wgsl */ `
+const PI : f32 = 3.14159265358979323846;
+const INV_PI : f32 = 0.31830988618379067154;
+const INFINITY_F : f32 = 1e20;
+const BVH_STACK_DEPTH : i32 = 64;
+
+struct Vertex {
+  posU   : vec4<f32>, // xyz = pos, w = u
+  normV  : vec4<f32>, // xyz = normal, w = v
+  matPad : vec4<f32>, // x = matIdx
+};
+
+struct BVHNode {
+  boundsMin : vec3<f32>,
+  data0     : u32, // leaf: 0xffff0000 | triCount, inner: splitAxis
+  boundsMax : vec3<f32>,
+  data1     : u32, // leaf: triOffset, inner: rightChildIndex
+};
+
+struct MaterialData {
+  albedoRoughness   : vec4<f32>,
+  emissiveMetalness : vec4<f32>,
+  atlasRect         : vec4<f32>,
+};
+
+// All vec4/uvec4 aligned to 16 bytes
+struct RTUniforms {
+  cameraPos_frame       : vec4<f32>, // xyz = cameraPos, w = frame
+  lightPos_radius       : vec4<f32>, // xyz = lightPos,  w = lightRadius
+  lightColor_intensity  : vec4<f32>, // rgb = linearColor, w = lightIntensity
+  rtParams0             : vec4<f32>, // x = aoRadius, y = envIntensity, z = fireflyClamp, w = giScaleInv
+  rtCounts              : vec4<u32>, // x = shadowSpp, y = aoSpp, z = giBounces, w = giSpp
+  fullRes_outRes        : vec4<u32>, // xy = gbufferRes, zw = outputRes
+};
+
+// Group 0: Scene Geometry & BVH Storage Buffers (shared across all RT passes)
+@group(0) @binding(0) var<storage, read> uVertices  : array<Vertex>;
+@group(0) @binding(1) var<storage, read> uIndices   : array<u32>;
+@group(0) @binding(2) var<storage, read> uBvhNodes  : array<BVHNode>;
+@group(0) @binding(3) var<storage, read> uMaterials : array<MaterialData>;
+@group(0) @binding(4) var uAlbedoAtlas              : texture_2d<f32>;
+@group(0) @binding(5) var uAtlasSampler             : sampler;
+
+// Group 1: G-Buffer + Uniforms + Output Storage Texture
+@group(1) @binding(0) var<uniform> uRT              : RTUniforms;
+@group(1) @binding(1) var uGPosDepth                : texture_2d<f32>;
+@group(1) @binding(2) var uGNormalRough             : texture_2d<f32>;
+@group(1) @binding(3) var uGAlbedoMetal             : texture_2d<f32>;
+@group(1) @binding(4) var uOutputTex                : texture_storage_2d<rgba16float, write>;
+
+// --- RNG & Spatio-Temporal Blue-Noise-like Low Discrepancy Sequence (IGN + R2) ---
+fn pcgHash(v : u32) -> u32 {
+  let state = v * 747796405u + 2891336453u;
+  let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+fn rand(seed : ptr<function, u32>) -> f32 {
+  *seed = pcgHash(*seed);
+  return f32(*seed) * (1.0 / 4294967296.0);
+}
+
+fn ign(pixelPos : vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(pixelPos, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn sampleBlueR2(pixelPos : vec2<f32>, sampleIdx : u32, dimOffset : f32) -> vec2<f32> {
+  let r2 = vec2<f32>(0.7548776662, 0.5698402910);
+  let i1 = ign(pixelPos + vec2<f32>(17.0, 31.0) * dimOffset);
+  let i2 = ign(pixelPos + vec2<f32>(43.0, 13.0) * dimOffset + vec2<f32>(5.588238, 11.17647));
+  return fract(vec2<f32>(i1, i2) + r2 * f32(sampleIdx));
+}
+
+// --- Orthonormal Basis & Hemisphere Samplers ---
+fn buildONB(n : vec3<f32>) -> mat3x3<f32> {
+  let s = select(-1.0, 1.0, n.z >= 0.0);
+  let a = -1.0 / (s + n.z);
+  let b = n.x * n.y * a;
+  let t = vec3<f32>(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+  let bt = vec3<f32>(b, s + n.y * n.y * a, -n.y);
+  return mat3x3<f32>(t, bt, n);
+}
+
+fn sampleCosineHemisphere(n : vec3<f32>, u : vec2<f32>) -> vec3<f32> {
+  let phi = 2.0 * PI * u.x;
+  let r = sqrt(u.y);
+  let x = r * cos(phi);
+  let y = r * sin(phi);
+  let z = sqrt(max(0.0, 1.0 - u.y));
+  let onb = buildONB(n);
+  return normalize(onb * vec3<f32>(x, y, z));
+}
+
+fn sampleGGXHalfVector(n : vec3<f32>, alpha : f32, u : vec2<f32>) -> vec3<f32> {
+  let phi = 2.0 * PI * u.x;
+  let a2 = alpha * alpha;
+  let cosTheta = sqrt(max(0.0, (1.0 - u.y) / (1.0 + (a2 - 1.0) * u.y)));
+  let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+  let onb = buildONB(n);
+  return normalize(onb * vec3<f32>(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta));
+}
+
+// --- BVH Intersection Primitives ---
+fn intersectAABB(ro : vec3<f32>, invDir : vec3<f32>, bmin : vec3<f32>, bmax : vec3<f32>) -> vec2<f32> {
+  let t0 = (bmin - ro) * invDir;
+  let t1 = (bmax - ro) * invDir;
+  let tmin = min(t0, t1);
+  let tmax = max(t0, t1);
+  let nearT = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+  let farT = min(min(tmax.x, tmax.y), tmax.z);
+  return vec2<f32>(nearT, farT);
+}
+
+struct HitInfo {
+  hit       : bool,
+  dist      : f32,
+  bary      : vec3<f32>,
+  geomNorm  : vec3<f32>,
+  side      : f32,
+  i0        : u32,
+  i1        : u32,
+  i2        : u32,
+};
+
+fn intersectTriangle(
+  ro : vec3<f32>, rd : vec3<f32>, a : vec3<f32>, b : vec3<f32>, c : vec3<f32>,
+  maxDist : f32
+) -> vec4<f32> {
+  // Returns (dist, u, v, side); dist < 0 means miss
+  let e1 = b - a;
+  let e2 = c - a;
+  let norm = cross(e1, e2);
+  let det = -dot(rd, norm);
+  if (abs(det) < 1e-8) {
+    return vec4<f32>(-1.0);
+  }
+  let invDet = 1.0 / det;
+  let ao = ro - a;
+  let dao = cross(ao, rd);
+  let u = dot(e2, dao) * invDet;
+  let v = -dot(e1, dao) * invDet;
+  let t = dot(ao, norm) * invDet;
+  let w = 1.0 - u - v;
+  let eps = 1e-5;
+  if (t > 0.0 && t < maxDist && u >= -eps && v >= -eps && w >= -eps) {
+    return vec4<f32>(t, u, v, select(-1.0, 1.0, det >= 0.0));
+  }
+  return vec4<f32>(-1.0);
+}
+
+fn bvhIntersectAnyHit(ro : vec3<f32>, rd : vec3<f32>, maxDist : f32) -> bool {
+  let invDir = 1.0 / rd;
+  var stack : array<u32, 64>;
+  var ptr : i32 = 0;
+  stack[0] = 0u;
+
+  while (ptr >= 0 && ptr < BVH_STACK_DEPTH) {
+    let idx = stack[ptr];
+    ptr -= 1;
+
+    let node = uBvhNodes[idx];
+    let hitT = intersectAABB(ro, invDir, node.boundsMin, node.boundsMax);
+    if (hitT.x > hitT.y || hitT.x > maxDist) {
+      continue;
+    }
+
+    let isLeaf = (node.data0 & 0xffff0000u) != 0u;
+    if (isLeaf) {
+      let count = node.data0 & 0x0000ffffu;
+      let offset = node.data1;
+      for (var t = 0u; t < count; t += 1u) {
+        let base = (offset + t) * 3u;
+        let i0 = uIndices[base + 0u];
+        let i1 = uIndices[base + 1u];
+        let i2 = uIndices[base + 2u];
+        let a = uVertices[i0].posU.xyz;
+        let b = uVertices[i1].posU.xyz;
+        let c = uVertices[i2].posU.xyz;
+        let res = intersectTriangle(ro, rd, a, b, c, maxDist);
+        if (res.x > 0.0) {
+          return true;
+        }
+      }
+    } else {
+      let leftIdx = idx + 1u;
+      let rightIdx = node.data1;
+      let splitAxis = node.data0 & 0x0000ffffu;
+      var axisDir = rd.x;
+      if (splitAxis == 1u) { axisDir = rd.y; }
+      else if (splitAxis == 2u) { axisDir = rd.z; }
+
+      let c1 = select(rightIdx, leftIdx, axisDir >= 0.0);
+      let c2 = select(leftIdx, rightIdx, axisDir >= 0.0);
+      ptr += 1;
+      stack[ptr] = c2;
+      ptr += 1;
+      stack[ptr] = c1;
+    }
+  }
+  return false;
+}
+
+fn bvhIntersectClosest(ro : vec3<f32>, rd : vec3<f32>) -> HitInfo {
+  var hit : HitInfo;
+  hit.hit = false;
+  hit.dist = INFINITY_F;
+
+  let invDir = 1.0 / rd;
+  var stack : array<u32, 64>;
+  var ptr : i32 = 0;
+  stack[0] = 0u;
+
+  while (ptr >= 0 && ptr < BVH_STACK_DEPTH) {
+    let idx = stack[ptr];
+    ptr -= 1;
+
+    let node = uBvhNodes[idx];
+    let hitT = intersectAABB(ro, invDir, node.boundsMin, node.boundsMax);
+    if (hitT.x > hitT.y || hitT.x > hit.dist) {
+      continue;
+    }
+
+    let isLeaf = (node.data0 & 0xffff0000u) != 0u;
+    if (isLeaf) {
+      let count = node.data0 & 0x0000ffffu;
+      let offset = node.data1;
+      for (var t = 0u; t < count; t += 1u) {
+        let base = (offset + t) * 3u;
+        let i0 = uIndices[base + 0u];
+        let i1 = uIndices[base + 1u];
+        let i2 = uIndices[base + 2u];
+        let a = uVertices[i0].posU.xyz;
+        let b = uVertices[i1].posU.xyz;
+        let c = uVertices[i2].posU.xyz;
+        let res = intersectTriangle(ro, rd, a, b, c, hit.dist);
+        if (res.x > 0.0) {
+          hit.hit = true;
+          hit.dist = res.x;
+          hit.bary = vec3<f32>(1.0 - res.y - res.z, res.y, res.z);
+          hit.side = res.w;
+          hit.geomNorm = res.w * normalize(cross(b - a, c - a));
+          hit.i0 = i0;
+          hit.i1 = i1;
+          hit.i2 = i2;
+        }
+      }
+    } else {
+      let leftIdx = idx + 1u;
+      let rightIdx = node.data1;
+      let splitAxis = node.data0 & 0x0000ffffu;
+      var axisDir = rd.x;
+      if (splitAxis == 1u) { axisDir = rd.y; }
+      else if (splitAxis == 2u) { axisDir = rd.z; }
+
+      let c1 = select(rightIdx, leftIdx, axisDir >= 0.0);
+      let c2 = select(leftIdx, rightIdx, axisDir >= 0.0);
+      ptr += 1;
+      stack[ptr] = c2;
+      ptr += 1;
+      stack[ptr] = c1;
+    }
+  }
+  return hit;
+}
+
+fn intersectSphere(ro : vec3<f32>, rd : vec3<f32>, center : vec3<f32>, radius : f32) -> f32 {
+  let oc = ro - center;
+  let b = dot(oc, rd);
+  let c = dot(oc, oc) - radius * radius;
+  let h = b * b - c;
+  if (h < 0.0) { return -1.0; }
+  let t = -b - sqrt(h);
+  return select(-1.0, t, t > 0.0);
+}
+
+fn evalEnvironment(dir : vec3<f32>) -> vec3<f32> {
+  let t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+  let sky = mix(vec3<f32>(0.04, 0.05, 0.07), vec3<f32>(0.14, 0.19, 0.28), t);
+  return sky * uRT.rtParams0.y;
+}
+
+struct HitSurface {
+  albedo    : vec3<f32>,
+  emissive  : vec3<f32>,
+  normal    : vec3<f32>,
+  roughness : f32,
+  metalness : f32,
+};
+
+fn fetchHitSurface(hit : HitInfo) -> HitSurface {
+  let v0 = uVertices[hit.i0];
+  let v1 = uVertices[hit.i1];
+  let v2 = uVertices[hit.i2];
+
+  let interpN = v0.normV.xyz * hit.bary.x + v1.normV.xyz * hit.bary.y + v2.normV.xyz * hit.bary.z;
+  var n = select(hit.geomNorm, normalize(interpN) * hit.side, length(interpN) > 0.001);
+  if (dot(n, hit.geomNorm) < 0.0) { n = hit.geomNorm; }
+
+  let uv = vec2<f32>(
+    v0.posU.w * hit.bary.x + v1.posU.w * hit.bary.y + v2.posU.w * hit.bary.z,
+    v0.normV.w * hit.bary.x + v1.normV.w * hit.bary.y + v2.normV.w * hit.bary.z
+  );
+
+  let matIdx = u32(v0.matPad.x + 0.5);
+  let mat = uMaterials[matIdx];
+  var albedo = mat.albedoRoughness.rgb;
+  if (mat.atlasRect.z > 0.0 && mat.atlasRect.w > 0.0) {
+    let atlasUv = mat.atlasRect.xy + fract(uv) * mat.atlasRect.zw;
+    let texCol = textureSampleLevel(uAlbedoAtlas, uAtlasSampler, atlasUv, 0.0).rgb;
+    albedo *= pow(max(texCol, vec3<f32>(0.0)), vec3<f32>(2.2));
+  }
+
+  var s : HitSurface;
+  s.albedo = albedo;
+  s.emissive = mat.emissiveMetalness.rgb;
+  s.normal = n;
+  s.roughness = clamp(mat.albedoRoughness.a, 0.04, 1.0);
+  s.metalness = clamp(mat.emissiveMetalness.a, 0.0, 1.0);
+  return s;
+}
+
+// Sample visibility & direct diffuse radiance from the main spherical area light
+fn sampleMainLightShadow(hitPos : vec3<f32>, normal : vec3<f32>, uSample : vec2<f32>) -> vec2<f32> {
+  // Returns vec2(visibility, solidAngle * NdotL)
+  let lightPos = uRT.lightPos_radius.xyz;
+  let R = max(uRT.lightPos_radius.w, 0.02);
+  let toLight = lightPos - hitPos;
+  let dist2 = dot(toLight, toLight);
+  let dist = sqrt(dist2);
+
+  var lightDir : vec3<f32>;
+  var solidAngle : f32;
+  var maxRayDist : f32;
+
+  if (dist <= R * 1.01) {
+    lightDir = sampleCosineHemisphere(normal, uSample);
+    solidAngle = 2.0 * PI;
+    maxRayDist = R;
+  } else {
+    let sinThetaMax2 = clamp((R * R) / dist2, 0.0, 0.9999);
+    let cosThetaMax = sqrt(max(0.0, 1.0 - sinThetaMax2));
+    solidAngle = 2.0 * PI * (1.0 - cosThetaMax);
+
+    let cosTheta = 1.0 - uSample.x * (1.0 - cosThetaMax);
+    let sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    let phi = 2.0 * PI * uSample.y;
+
+    let w = toLight / dist;
+    let onb = buildONB(w);
+    lightDir = normalize(onb * vec3<f32>(cos(phi) * sinTheta, sin(phi) * sinTheta, cosTheta));
+
+    let tSphere = intersectSphere(hitPos, lightDir, lightPos, R);
+    maxRayDist = select(max(dist - R, 0.0), max(tSphere - 0.002, 0.0), tSphere > 0.0);
+  }
+
+  let ndl = dot(normal, lightDir);
+  if (ndl <= 0.0) {
+    return vec2<f32>(0.0, 0.0);
+  }
+
+  let origin = hitPos + normal * 0.003;
+  let occluded = bvhIntersectAnyHit(origin, lightDir, maxRayDist);
+  if (occluded) {
+    return vec2<f32>(0.0, 0.0);
+  }
+  return vec2<f32>(1.0, solidAngle * ndl);
+}
+
+fn evalMainLightDirectDiffuse(hitPos : vec3<f32>, normal : vec3<f32>, albedo : vec3<f32>, uSample : vec2<f32>) -> vec3<f32> {
+  let R = max(uRT.lightPos_radius.w, 0.02);
+  let lightRadiance = (uRT.lightColor_intensity.rgb * uRT.lightColor_intensity.w) / (PI * R * R);
+  let visWeight = sampleMainLightShadow(hitPos, normal, uSample);
+  if (visWeight.x <= 0.0) {
+    return vec3<f32>(0.0);
+  }
+  return (albedo * INV_PI) * lightRadiance * visWeight.y;
+}
+
+// Map output pixel coordinate to corresponding full-resolution G-Buffer pixel coordinate
+fn mapToGBufferPixel(outPixel : vec2<u32>) -> vec2<i32> {
+  let outRes = vec2<f32>(uRT.fullRes_outRes.zw);
+  let fullRes = vec2<f32>(uRT.fullRes_outRes.xy);
+  let uv = (vec2<f32>(outPixel) + 0.5) / outRes;
+  let gp = vec2<i32>(floor(uv * fullRes));
+  return clamp(gp, vec2<i32>(0), vec2<i32>(uRT.fullRes_outRes.xy) - vec2<i32>(1));
+}
+
+// ============================================================================
+// PASS 2A: Independent RT Soft Shadows Compute Shader (Full Res)
+// Writes: .r = shadow visibility [0..1]
+// ============================================================================
+@compute @workgroup_size(8, 8, 1)
+fn traceShadows(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let outRes = uRT.fullRes_outRes.zw;
+  if (gid.x >= outRes.x || gid.y >= outRes.y) { return; }
+
+  let gCoord = vec2<i32>(gid.xy);
+  let posDepth = textureLoad(uGPosDepth, gCoord, 0);
+  if (posDepth.w <= 0.0) {
+    textureStore(uOutputTex, gCoord, vec4<f32>(1.0, 1.0, 0.0, 0.0));
+    return;
+  }
+
+  let worldPos = posDepth.xyz;
+  let normal = normalize(textureLoad(uGNormalRough, gCoord, 0).xyz);
+  let frame = u32(uRT.cameraPos_frame.w);
+  let spp = max(uRT.rtCounts.x, 1u);
+  let pixF = vec2<f32>(gid.xy);
+
+  var visSum = 0.0;
+  for (var s = 0u; s < spp; s += 1u) {
+    let u = sampleBlueR2(pixF, frame * spp + s, 0.0);
+    visSum += sampleMainLightShadow(worldPos, normal, u).x;
+  }
+  let vis = visSum / f32(spp);
+  textureStore(uOutputTex, gCoord, vec4<f32>(vis, 0.0, 0.0, 1.0));
+}
+
+// ============================================================================
+// PASS 2B: Independent RT Ambient Occlusion Compute Shader (Full Res)
+// Writes: .r = AO visibility [0..1]
+// ============================================================================
+@compute @workgroup_size(8, 8, 1)
+fn traceAO(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let outRes = uRT.fullRes_outRes.zw;
+  if (gid.x >= outRes.x || gid.y >= outRes.y) { return; }
+
+  let gCoord = vec2<i32>(gid.xy);
+  let posDepth = textureLoad(uGPosDepth, gCoord, 0);
+  if (posDepth.w <= 0.0) {
+    textureStore(uOutputTex, gCoord, vec4<f32>(1.0, 1.0, 0.0, 0.0));
+    return;
+  }
+
+  let worldPos = posDepth.xyz;
+  let normal = normalize(textureLoad(uGNormalRough, gCoord, 0).xyz);
+  let aoRadius = uRT.rtParams0.x;
+  let frame = u32(uRT.cameraPos_frame.w);
+  let spp = max(uRT.rtCounts.y, 1u);
+  let pixF = vec2<f32>(gid.xy);
+
+  let origin = worldPos + normal * 0.003;
+  var aoSum = 0.0;
+  for (var s = 0u; s < spp; s += 1u) {
+    let u = sampleBlueR2(pixF, frame * spp + s, 1.0);
+    let dir = sampleCosineHemisphere(normal, u);
+    let occluded = bvhIntersectAnyHit(origin, dir, aoRadius);
+    aoSum += select(1.0, 0.0, occluded);
+  }
+  let ao = aoSum / f32(spp);
+  textureStore(uOutputTex, gCoord, vec4<f32>(ao, 0.0, 0.0, 1.0));
+}
+
+// ============================================================================
+// PASS 2C: Independent RT Global Illumination Compute Shader (Full or Half Res)
+// Traces 1-2 diffuse indirect bounces from G-Buffer primary hit.
+// Writes: .rgb = incoming diffuse irradiance (demodulated from primary albedo!), .a = 1.0
+// ============================================================================
+@compute @workgroup_size(8, 8, 1)
+fn traceGI(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let outRes = uRT.fullRes_outRes.zw;
+  if (gid.x >= outRes.x || gid.y >= outRes.y) { return; }
+
+  let outCoord = vec2<i32>(gid.xy);
+  let gCoord = mapToGBufferPixel(gid.xy);
+  let posDepth = textureLoad(uGPosDepth, gCoord, 0);
+  if (posDepth.w <= 0.0) {
+    textureStore(uOutputTex, outCoord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+    return;
+  }
+
+  let primaryPos = posDepth.xyz;
+  let primaryNormal = normalize(textureLoad(uGNormalRough, gCoord, 0).xyz);
+  let frame = u32(uRT.cameraPos_frame.w);
+  let maxBounces = clamp(uRT.rtCounts.z, 1u, 3u);
+  let spp = max(uRT.rtCounts.w, 1u);
+  let fireflyClamp = uRT.rtParams0.z;
+  let pixF = vec2<f32>(gid.xy);
+
+  var seed = pcgHash(gid.x + gid.y * 65537u + frame * 16777619u);
+  var giSum = vec3<f32>(0.0);
+
+  for (var s = 0u; s < spp; s += 1u) {
+    let u0 = sampleBlueR2(pixF, frame * spp + s, 2.0);
+    var rayOrigin = primaryPos + primaryNormal * 0.003;
+    var rayDir = sampleCosineHemisphere(primaryNormal, u0);
+    // Cosine hemisphere PDF = cos(theta)/PI; combined with Lambertian BRDF (1/PI * cos(theta)),
+    // the PI cancels out so incoming diffuse irradiance weight starts at 1.0!
+    var throughput = vec3<f32>(1.0);
+    var sampleIrr = vec3<f32>(0.0);
+
+    for (var b = 0u; b < maxBounces; b += 1u) {
+      let hit = bvhIntersectClosest(rayOrigin, rayDir);
+      if (!hit.hit) {
+        sampleIrr += throughput * evalEnvironment(rayDir);
+        break;
+      }
+
+      let hitPos = rayOrigin + rayDir * hit.dist;
+      let surf = fetchHitSurface(hit);
+
+      sampleIrr += throughput * surf.emissive;
+
+      // Next Event Estimation at secondary bounce point (captures colored wall -> indirect light!)
+      let uL = select(vec2<f32>(rand(&seed), rand(&seed)), sampleBlueR2(pixF, frame * spp + s, 3.0), b == 0u);
+      let diffAlbedo = surf.albedo * (1.0 - surf.metalness * 0.7);
+      sampleIrr += throughput * evalMainLightDirectDiffuse(hitPos, surf.normal, diffAlbedo, uL);
+
+      if (b + 1u >= maxBounces) {
+        break;
+      }
+
+      throughput *= diffAlbedo;
+      let uNext = vec2<f32>(rand(&seed), rand(&seed));
+      rayDir = sampleCosineHemisphere(surf.normal, uNext);
+      rayOrigin = hitPos + hit.geomNorm * 0.003;
+    }
+
+    let maxC = max(sampleIrr.r, max(sampleIrr.g, sampleIrr.b));
+    if (maxC > fireflyClamp) {
+      sampleIrr *= fireflyClamp / maxC;
+    }
+    giSum += max(sampleIrr, vec3<f32>(0.0));
+  }
+
+  textureStore(uOutputTex, outCoord, vec4<f32>(giSum / f32(spp), 1.0));
+}
+
+// ============================================================================
+// PASS 2D: Independent RT Specular Reflection Compute Shader (Full or Half Res)
+// Traces GGX importance-sampled reflection ray from G-Buffer primary hit.
+// Writes: .rgb = incoming reflected radiance, .a = 1.0
+// ============================================================================
+@compute @workgroup_size(8, 8, 1)
+fn traceSpecular(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let outRes = uRT.fullRes_outRes.zw;
+  if (gid.x >= outRes.x || gid.y >= outRes.y) { return; }
+
+  let outCoord = vec2<i32>(gid.xy);
+  let gCoord = mapToGBufferPixel(gid.xy);
+  let posDepth = textureLoad(uGPosDepth, gCoord, 0);
+  if (posDepth.w <= 0.0) {
+    textureStore(uOutputTex, outCoord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
+    return;
+  }
+
+  let normRough = textureLoad(uGNormalRough, gCoord, 0);
+  let roughness = clamp(normRough.w, 0.04, 1.0);
+  let matIdF = textureLoad(uGAlbedoMetal, gCoord, 0).w;
+  let matIdx = u32(max(matIdF - 1.0, 0.0) + 0.5);
+  let metalness = clamp(uMaterials[matIdx].emissiveMetalness.a, 0.0, 1.0);
+
+  // Skip glossy reflection ray on very rough non-metals (diffuse GI already handles them)
+  if (roughness > 0.72 && metalness < 0.2) {
+    textureStore(uOutputTex, outCoord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    return;
+  }
+
+  let primaryPos = posDepth.xyz;
+  let primaryNormal = normalize(normRough.xyz);
+  let viewDir = normalize(uRT.cameraPos_frame.xyz - primaryPos);
+  let frame = u32(uRT.cameraPos_frame.w);
+  let pixF = vec2<f32>(gid.xy);
+
+  let alpha = max(roughness * roughness, 0.002);
+  let u = sampleBlueR2(pixF, frame, 4.0);
+  let H = sampleGGXHalfVector(primaryNormal, alpha, u);
+  let rayDir = reflect(-viewDir, H);
+
+  if (dot(rayDir, primaryNormal) <= 0.0) {
+    textureStore(uOutputTex, outCoord, vec4<f32>(0.0, 0.0, 0.0, 1.0));
+    return;
+  }
+
+  let rayOrigin = primaryPos + primaryNormal * 0.003;
+  let hit = bvhIntersectClosest(rayOrigin, rayDir);
+
+  let lightPos = uRT.lightPos_radius.xyz;
+  let R = max(uRT.lightPos_radius.w, 0.02);
+  let lightDist = intersectSphere(rayOrigin, rayDir, lightPos, R);
+  let hitLight = lightDist > 0.0 && (!hit.hit || lightDist < hit.dist);
+
+  var refl = vec3<f32>(0.0);
+  if (hitLight) {
+    let lightRadiance = (uRT.lightColor_intensity.rgb * uRT.lightColor_intensity.w) / (PI * R * R);
+    refl = lightRadiance;
+  } else if (!hit.hit) {
+    refl = evalEnvironment(rayDir);
+  } else {
+    let hitPos = rayOrigin + rayDir * hit.dist;
+    let surf = fetchHitSurface(hit);
+    let uL = sampleBlueR2(pixF, frame, 5.0);
+    let direct = evalMainLightDirectDiffuse(hitPos, surf.normal, surf.albedo, uL);
+    // Add subtle ambient bounce estimate so reflected shadowed walls aren't pitch black
+    let approxAmbient = surf.albedo * 0.06 * (0.5 + 0.5 * surf.normal.y);
+    refl = surf.emissive + direct + approxAmbient;
+  }
+
+  let fireflyClamp = uRT.rtParams0.z;
+  let maxC = max(refl.r, max(refl.g, refl.b));
+  if (maxC > fireflyClamp) {
+    refl *= fireflyClamp / maxC;
+  }
+
+  textureStore(uOutputTex, outCoord, vec4<f32>(max(refl, vec3<f32>(0.0)), 1.0));
+}
+`;

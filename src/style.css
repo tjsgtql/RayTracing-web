@@ -16,11 +16,23 @@ body,
   user-select: none;
 }
 
+#viewport-webgpu,
 #viewport {
+  position: fixed;
+  inset: 0;
   display: block;
   width: 100%;
   height: 100%;
   outline: none;
+}
+
+#viewport-webgpu {
+  z-index: 1;
+  display: none;
+}
+
+#viewport {
+  z-index: 2;
 }
 
 .hud-panel {
@@ -69,6 +81,12 @@ body,
   background: rgba(16, 185, 129, 0.22);
   color: #34d399;
   border: 1px solid rgba(52, 211, 153, 0.35);
+}
+
+.badge.hybrid {
+  background: rgba(168, 85, 247, 0.24);
+  color: #c084fc;
+  border: 1px solid rgba(192, 132, 252, 0.42);
 }
 
 .hud-grid {
@@ -151,6 +169,12 @@ body,
 .tool-btn.active-pt {
   background: rgba(16, 185, 129, 0.28);
   border-color: rgba(52, 211, 153, 0.75);
+  color: #ffffff;
+}
+
+.tool-btn.active-hybrid {
+  background: rgba(168, 85, 247, 0.3);
+  border-color: rgba(192, 132, 252, 0.8);
   color: #ffffff;
 }
 
