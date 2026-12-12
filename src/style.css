@@ -1,0 +1,204 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #0d0f14;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+  color: #e6eaf2;
+  user-select: none;
+}
+
+#viewport {
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
+.hud-panel {
+  position: fixed;
+  background: rgba(16, 19, 27, 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  z-index: 20;
+}
+
+/* Performance HUD */
+#perf-hud {
+  top: 14px;
+  left: 14px;
+  width: 236px;
+  padding: 10px 12px;
+  font-size: 12px;
+}
+
+.hud-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 700;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: #93a1be;
+  margin-bottom: 8px;
+}
+
+.badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: rgba(59, 130, 246, 0.22);
+  color: #60a5fa;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+}
+
+.badge.pathtrace {
+  background: rgba(16, 185, 129, 0.22);
+  color: #34d399;
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+
+.hud-grid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  row-gap: 4px;
+  column-gap: 8px;
+  margin-bottom: 8px;
+}
+
+.hud-grid .label {
+  color: #8b97b0;
+}
+
+.hud-grid .value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  color: #f1f5f9;
+  text-align: right;
+}
+
+#fps-graph {
+  display: block;
+  width: 100%;
+  height: 36px;
+  border-radius: 6px;
+  background: rgba(8, 10, 15, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+/* Top Toolbar */
+#toolbar {
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+.tool-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tool-divider {
+  width: 1px;
+  height: 20px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.tool-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  color: #dce3f0;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.tool-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.tool-btn.active {
+  background: rgba(59, 130, 246, 0.28);
+  border-color: rgba(96, 165, 250, 0.7);
+  color: #ffffff;
+}
+
+.tool-btn.primary {
+  background: rgba(37, 99, 235, 0.75);
+  border-color: rgba(96, 165, 250, 0.7);
+  color: #ffffff;
+}
+
+.tool-btn.primary:hover {
+  background: rgba(59, 130, 246, 0.9);
+}
+
+/* Bottom Status Bar */
+#status-bar {
+  bottom: 14px;
+  left: 14px;
+  padding: 7px 12px;
+  font-size: 12px;
+  color: #aeb8cc;
+  max-width: calc(100vw - 320px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Drag & Drop Overlay */
+#drop-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(4px);
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+#drop-overlay.hidden {
+  display: none;
+}
+
+.drop-box {
+  padding: 28px 42px;
+  border: 2px dashed #60a5fa;
+  border-radius: 14px;
+  background: rgba(30, 41, 59, 0.88);
+  color: #e2e8f0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+/* lil-gui styling tweak */
+.lil-gui.root {
+  top: 14px !important;
+  right: 14px !important;
+  z-index: 25 !important;
+}

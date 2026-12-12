@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Three.js Ray Tracing Demo</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="viewport"></canvas>
+
+      <!-- Performance & Telemetry HUD -->
+      <div id="perf-hud" class="hud-panel">
+        <div class="hud-title">
+          <span>PERFORMANCE</span>
+          <span id="hud-mode-badge" class="badge">RASTER</span>
+        </div>
+        <div class="hud-grid">
+          <span class="label">FPS</span><span id="stat-fps" class="value">--</span>
+          <span class="label">Frame Time</span><span id="stat-ms" class="value">-- ms</span>
+          <span class="label">Resolution</span><span id="stat-res" class="value">--</span>
+          <span class="label">Triangles</span><span id="stat-tris" class="value">--</span>
+          <span class="label">Draw Calls</span><span id="stat-calls" class="value">--</span>
+          <span class="label">Geometries</span><span id="stat-geos" class="value">--</span>
+          <span class="label">Samples</span><span id="stat-spp" class="value">--</span>
+          <span class="label">BVH Build</span><span id="stat-bvh" class="value">--</span>
+        </div>
+        <canvas id="fps-graph" width="210" height="36"></canvas>
+      </div>
+
+      <!-- Top Toolbar -->
+      <div id="toolbar" class="hud-panel">
+        <div class="tool-group">
+          <button id="btn-translate" class="tool-btn active" title="移动 (W)">移动 [W]</button>
+          <button id="btn-rotate" class="tool-btn" title="旋转 (E)">旋转 [E]</button>
+          <button id="btn-scale" class="tool-btn" title="缩放 (R)">缩放 [R]</button>
+          <button id="btn-deselect" class="tool-btn" title="取消选中 (Esc)">取消选中</button>
+        </div>
+        <div class="tool-divider"></div>
+        <div class="tool-group">
+          <button id="btn-import-gltf" class="tool-btn primary">导入 glTF / GLB</button>
+          <input id="file-gltf-input" type="file" accept=".gltf,.glb" style="display: none" />
+          <button id="btn-reset-scene" class="tool-btn" title="重置默认场景">重置场景</button>
+        </div>
+      </div>
+
+      <!-- Bottom Help & Selection Bar -->
+      <div id="status-bar" class="hud-panel">
+        <span id="selection-info">未选中物体（左键点击物体选中，支持拖入 .glb / .gltf 文件）</span>
+      </div>
+
+      <!-- Drag & Drop Overlay -->
+      <div id="drop-overlay" class="hidden">
+        <div class="drop-box">松开鼠标导入 glTF / GLB 模型</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
