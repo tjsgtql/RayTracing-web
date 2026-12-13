@@ -9,11 +9,15 @@ body,
 #app {
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
   background: #0d0f14;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
   color: #e6eaf2;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 #viewport-webgpu,
@@ -24,6 +28,7 @@ body,
   width: 100%;
   height: 100%;
   outline: none;
+  touch-action: none;
 }
 
 #viewport-webgpu {
@@ -33,6 +38,11 @@ body,
 
 #viewport {
   z-index: 2;
+}
+
+/* Desktop keeps #toolbar and #status-bar independently fixed */
+#bottom-dock {
+  display: contents;
 }
 
 .hud-panel {
@@ -55,15 +65,74 @@ body,
   font-size: 12px;
 }
 
+#perf-hud.collapsed {
+  width: auto;
+  padding: 7px 10px;
+}
+
 .hud-title {
+  appearance: none;
+  border: none;
+  background: transparent;
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  font-family: inherit;
   font-weight: 700;
   font-size: 11px;
   letter-spacing: 0.08em;
   color: #93a1be;
   margin-bottom: 8px;
+  cursor: pointer;
+  text-align: left;
+  padding: 0;
+}
+
+#perf-hud.collapsed .hud-title {
+  margin-bottom: 0;
+}
+
+.hud-mini-fps {
+  display: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #f1f5f9;
+  white-space: nowrap;
+}
+
+#perf-hud.collapsed .hud-title-text {
+  display: none;
+}
+
+#perf-hud.collapsed .hud-mini-fps {
+  display: inline-block;
+}
+
+.hud-title-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.hud-chevron {
+  font-size: 10px;
+  color: #8b97b0;
+  line-height: 1;
+  transition: transform 0.18s ease;
+  flex-shrink: 0;
+}
+
+#perf-hud.collapsed .hud-chevron {
+  transform: rotate(-90deg);
+}
+
+#perf-hud.collapsed .hud-body {
+  display: none;
 }
 
 .badge {
@@ -75,6 +144,9 @@ body,
   background: rgba(59, 130, 246, 0.22);
   color: #60a5fa;
   border: 1px solid rgba(96, 165, 250, 0.35);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .badge.pathtrace {
@@ -162,16 +234,25 @@ body,
   color: #dce3f0;
   font-size: 11.5px;
   font-weight: 500;
+  line-height: 1.35;
   padding: 4px 7px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: manipulation;
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 
 .tool-btn:hover {
   background: rgba(255, 255, 255, 0.12);
   border-color: rgba(255, 255, 255, 0.24);
+}
+
+.tool-btn:active {
+  background: rgba(255, 255, 255, 0.18);
 }
 
 .tool-btn.active {
@@ -220,6 +301,23 @@ body,
   background: rgba(59, 130, 246, 0.9);
 }
 
+.tool-btn.danger {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.55);
+  color: #fca5a5;
+}
+
+.tool-btn.danger:hover,
+.tool-btn.danger:active {
+  background: rgba(239, 68, 68, 0.38);
+  color: #ffffff;
+}
+
+.mobile-only-btn,
+.mobile-label {
+  display: none;
+}
+
 /* Bottom Status Bar */
 #status-bar {
   bottom: 14px;
@@ -258,6 +356,8 @@ body,
   color: #e2e8f0;
   font-size: 18px;
   font-weight: 600;
+  text-align: center;
+  max-width: calc(100vw - 32px);
 }
 
 /* lil-gui styling tweak */
@@ -265,4 +365,307 @@ body,
   top: 14px !important;
   right: 14px !important;
   z-index: 25 !important;
+  max-height: calc(100dvh - 28px) !important;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+/* Medium screens / tablets in landscape (901px - 1220px): avoid crowding toolbar */
+@media (max-width: 1220px) and (min-width: 901px) {
+  #perf-hud:not(.collapsed) {
+    width: 206px;
+    padding: 8px 10px;
+    font-size: 11.5px;
+  }
+
+  .lil-gui.root {
+    --width: 252px;
+  }
+
+  #toolbar {
+    left: calc(50% - 20px);
+    max-width: calc(100vw - 504px);
+  }
+}
+
+/* Mobile & narrow screens (<= 900px) */
+@media (max-width: 900px) {
+  .desktop-label {
+    display: none;
+  }
+
+  .mobile-label {
+    display: inline;
+  }
+
+  .mobile-only-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Top-left compact collapsible Performance HUD */
+  #perf-hud {
+    top: calc(10px + env(safe-area-inset-top));
+    left: calc(10px + env(safe-area-inset-left));
+    width: min(264px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    padding: 10px 12px;
+    z-index: 30;
+    transition: opacity 0.18s ease;
+  }
+
+  /* Hide Perf HUD smoothly while Control Panel is open on narrow screens to avoid overlap */
+  #app.gui-open #perf-hud {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  #perf-hud.collapsed {
+    width: auto;
+    max-width: calc(100vw - 134px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    padding: 7px 10px;
+    min-height: 36px;
+    display: flex;
+    align-items: center;
+  }
+
+  #perf-hud.collapsed .badge {
+    max-width: 125px;
+  }
+
+  /* Top-right collapsible Control Panel (lil-gui) */
+  .lil-gui.root {
+    top: calc(10px + env(safe-area-inset-top)) !important;
+    right: calc(10px + env(safe-area-inset-right)) !important;
+    z-index: 35 !important;
+    --background-color: rgba(16, 19, 27, 0.92);
+    --title-background-color: rgba(16, 19, 27, 0.94);
+    --widget-color: rgba(255, 255, 255, 0.11);
+    --hover-color: rgba(255, 255, 255, 0.18);
+    --focus-color: rgba(59, 130, 246, 0.35);
+    --widget-height: 30px;
+    --title-height: 36px;
+    --font-size: 12.5px;
+    --input-font-size: 14px;
+    --padding: 8px;
+    --spacing: 6px;
+    --slider-knob-width: 4px;
+    --widget-border-radius: 5px;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  .lil-gui.root.closed {
+    width: auto !important;
+    min-width: 104px;
+  }
+
+  .lil-gui.root.closed > .title {
+    padding: 0 12px;
+    text-align: center;
+  }
+
+  .lil-gui.root:not(.closed) {
+    width: min(380px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right))) !important;
+    max-height: calc(100dvh - 156px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) !important;
+  }
+
+  .lil-gui.root > .children {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+
+  /* Bottom Dock stack: status bar sits cleanly above toolbar without overlap */
+  #bottom-dock {
+    position: fixed;
+    left: calc(10px + env(safe-area-inset-left));
+    right: calc(10px + env(safe-area-inset-right));
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    z-index: 25;
+    pointer-events: none;
+  }
+
+  #status-bar {
+    position: static;
+    max-width: 100%;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    border-radius: 8px;
+    align-self: center;
+    pointer-events: auto;
+    cursor: pointer;
+    background: rgba(16, 19, 27, 0.78);
+  }
+
+  #status-bar.status-dismissed {
+    display: none;
+  }
+
+  #toolbar {
+    position: static;
+    transform: none;
+    max-width: 100%;
+    width: 100%;
+    padding: 7px 8px;
+    border-radius: 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    pointer-events: auto;
+  }
+
+  .tool-divider {
+    display: none;
+  }
+
+  /* Transform tools appear only when an object is selected on mobile */
+  .tool-group-transform {
+    display: none;
+    order: 0;
+    flex: 1 0 100%;
+    justify-content: center;
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  #app.has-selection .tool-group-transform {
+    display: flex;
+  }
+
+  /* Primary row: render pipeline selector */
+  .tool-group-pipeline {
+    order: 1;
+    flex: 1 0 100%;
+    justify-content: flex-start;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 1px;
+  }
+
+  /* Secondary row: scene switch (left) + scene actions (right) */
+  .tool-group-scene {
+    order: 2;
+    flex: 0 0 auto;
+  }
+
+  .tool-group-actions {
+    order: 3;
+    flex: 1 1 auto;
+    justify-content: flex-end;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .tool-group::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tool-btn {
+    font-size: 12px;
+    padding: 6px 9px;
+    min-height: 32px;
+    border-radius: 8px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tool-group-pipeline .tool-btn {
+    flex: 1 0 auto;
+    padding: 6px 6px;
+    font-size: 11.5px;
+  }
+
+  .drop-box {
+    padding: 20px 24px;
+    font-size: 15px;
+  }
+}
+
+/* Very narrow phones (<= 370px): tighten spacing so both dock rows stay compact */
+@media (max-width: 370px) {
+  .tool-btn {
+    font-size: 11px;
+    padding: 5px 7px;
+    min-height: 30px;
+  }
+
+  #toolbar {
+    padding: 6px;
+    gap: 5px;
+  }
+}
+
+/* Landscape mobile phones: keep bottom dock single-row to maximize 3D viewport height */
+@media (max-width: 900px) and (max-height: 500px) {
+  .lil-gui.root:not(.closed) {
+    max-height: calc(100dvh - 82px - env(safe-area-inset-top) - env(safe-area-inset-bottom)) !important;
+  }
+
+  #bottom-dock {
+    bottom: calc(6px + env(safe-area-inset-bottom));
+    gap: 4px;
+  }
+
+  #toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    justify-content: flex-start;
+    padding: 5px 7px;
+    gap: 6px;
+    border-radius: 12px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  #toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tool-group-transform,
+  .tool-group-pipeline,
+  .tool-group-scene,
+  .tool-group-actions {
+    flex: 0 0 auto;
+    overflow-x: visible;
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+
+  .tool-group-scene {
+    order: 0;
+  }
+
+  .tool-group-pipeline {
+    order: 1;
+  }
+
+  .tool-group-transform {
+    order: 2;
+  }
+
+  .tool-group-actions {
+    order: 3;
+  }
+
+  .tool-btn {
+    min-height: 28px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+  }
 }

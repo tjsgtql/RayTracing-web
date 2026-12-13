@@ -48,9 +48,19 @@ function setVisible(target: GUI | Controller, visible: boolean): void {
   else target.hide();
 }
 
+function isMobileViewport(): boolean {
+  return window.matchMedia('(max-width: 900px)').matches;
+}
+
+function isTouchDevice(): boolean {
+  return window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
+}
+
 class App {
+  private appEl: HTMLElement;
   private webglCanvas: HTMLCanvasElement;
   private webgpuCanvas: HTMLCanvasElement;
+  private statusBarEl: HTMLElement;
   private renderer: THREE.WebGLRenderer;
   private camera: THREE.PerspectiveCamera;
   private orbitControls: OrbitControls;
@@ -73,9 +83,13 @@ class App {
   private sceneLoadToken = 0;
   private campusSizeLabel: string | null = null;
   private loadingMessage: string | null = null;
+  private wasMobileLayout = isMobileViewport();
+  private statusIdleDismissed = false;
 
   private raycaster = new THREE.Raycaster();
   private pointerDownPos = new THREE.Vector2();
+  private activePointers = new Set<number>();
+  private hadMultiTouch = false;
   private selectedObject: THREE.Object3D | null = null;
   private selectionInfoEl: HTMLElement;
 
@@ -156,8 +170,10 @@ class App {
   private btnModeLumen!: HTMLElement;
 
   constructor() {
+    this.appEl = document.getElementById('app')!;
     this.webglCanvas = document.getElementById('viewport') as HTMLCanvasElement;
     this.webgpuCanvas = document.getElementById('viewport-webgpu') as HTMLCanvasElement;
+    this.statusBarEl = document.getElementById('status-bar')!;
     this.selectionInfoEl = document.getElementById('selection-info')!;
 
     this.renderer = new THREE.WebGLRenderer({
@@ -186,7 +202,15 @@ class App {
     this.skyBoxGenerator = new SkyBoxGenerator(this.renderer);
     this.pathTraceRenderer = new PathTraceRenderer(this.renderer);
     this.hybridRenderer = new WebGPUHybridRenderer(this.webgpuCanvas);
-    this.perfHud = new PerfHud();
+    const startMobile = isMobileViewport();
+    this.perfHud = new PerfHud({
+      initialCollapsed: startMobile,
+      onToggle: (collapsed) => {
+        if (!collapsed && isMobileViewport() && this.gui && !this.gui._closed) {
+          this.gui.close();
+        }
+      },
+    });
 
     this.syncSharedSvgfToRenderers(false);
 
@@ -198,6 +222,9 @@ class App {
     this.gizmoScene = new THREE.Scene();
     this.transformControls = new TransformControls(this.camera, this.webglCanvas);
     this.transformControls.setMode('translate');
+    if (isTouchDevice()) {
+      this.transformControls.setSize(1.2);
+    }
     this.gizmoScene.add(this.transformControls.getHelper());
 
     this.transformControls.addEventListener('dragging-changed', (event) => {
@@ -238,15 +265,38 @@ class App {
 
     this.gui = new GUI({ title: '控制面板', width: 285 });
     this.setupGui();
+    if (startMobile) {
+      this.gui.close();
+    }
+    this.appEl.classList.toggle('gui-open', !this.gui._closed);
+    this.gui.onOpenClose((changedGui) => {
+      if (changedGui === this.gui) {
+        const isOpen = !this.gui._closed;
+        this.appEl.classList.toggle('gui-open', isOpen);
+        if (isOpen && isMobileViewport()) {
+          this.perfHud.setCollapsed(true, false);
+        }
+      }
+    });
     this.setupToolbar();
     this.setupInteraction();
     this.setupDragAndDrop();
+
+    // Allow dismissing idle status hint on mobile by tapping the status bar
+    this.statusBarEl.addEventListener('click', () => {
+      if (isMobileViewport() && !this.loadingMessage && !this.selectedObject) {
+        this.statusIdleDismissed = true;
+        this.statusBarEl.classList.add('status-dismissed');
+      }
+    });
 
     // Activate outdoor real-world-scale campus demo by default and auto-load campus_park.glb
     void this.activateScenePreset('campus');
     void this.initWebGPUAndActivate();
 
     window.addEventListener('resize', this.onResize);
+    window.addEventListener('orientationchange', this.onResize);
+    window.visualViewport?.addEventListener('resize', this.onResize);
     this.animate();
   }
 
@@ -549,6 +599,7 @@ class App {
   private setPipeline(pipeline: ActivePipeline): void {
     if (isWebGPUPipeline(pipeline) && !this.hybridRenderer.isReady()) {
       const msg = this.hybridRenderer.getInitError() || '正在初始化 WebGPU，请稍候…';
+      this.statusBarEl.classList.remove('status-dismissed');
       this.selectionInfoEl.textContent = msg;
       return;
     }
@@ -1563,6 +1614,7 @@ class App {
     const btnTranslate = document.getElementById('btn-translate')!;
     const btnRotate = document.getElementById('btn-rotate')!;
     const btnScale = document.getElementById('btn-scale')!;
+    const btnDelete = document.getElementById('btn-delete-selected');
     const btnDeselect = document.getElementById('btn-deselect')!;
     const btnImport = document.getElementById('btn-import-gltf')!;
     const btnLoadDefault = document.getElementById('btn-load-default')!;
@@ -1596,6 +1648,7 @@ class App {
     btnTranslate.addEventListener('click', () => setMode('translate'));
     btnRotate.addEventListener('click', () => setMode('rotate'));
     btnScale.addEventListener('click', () => setMode('scale'));
+    btnDelete?.addEventListener('click', () => this.deleteSelectedObject());
     btnDeselect.addEventListener('click', () => this.selectObject(null));
 
     btnImport.addEventListener('click', () => fileInput.click());
@@ -1629,16 +1682,38 @@ class App {
 
   private setupInteraction(): void {
     this.webglCanvas.addEventListener('pointerdown', (e) => {
-      this.pointerDownPos.set(e.clientX, e.clientY);
+      this.activePointers.add(e.pointerId);
+      if (this.activePointers.size > 1) {
+        this.hadMultiTouch = true;
+      } else {
+        this.hadMultiTouch = false;
+        this.pointerDownPos.set(e.clientX, e.clientY);
+      }
+    });
+
+    const clearPointer = (pointerId: number) => {
+      this.activePointers.delete(pointerId);
+      if (this.activePointers.size === 0) {
+        this.hadMultiTouch = false;
+      }
+    };
+
+    this.webglCanvas.addEventListener('pointercancel', (e) => {
+      clearPointer(e.pointerId);
     });
 
     this.webglCanvas.addEventListener('pointerup', (e) => {
-      if (e.button !== 0) return;
+      const wasMultiTouch = this.hadMultiTouch || this.activePointers.size > 1;
+      clearPointer(e.pointerId);
+      if (wasMultiTouch) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
       const dist = Math.hypot(
         e.clientX - this.pointerDownPos.x,
         e.clientY - this.pointerDownPos.y
       );
-      if (dist > 5 || this.transformControls.dragging) return;
+      const tapThreshold = e.pointerType === 'touch' ? 12 : 5;
+      if (dist > tapThreshold || this.transformControls.dragging) return;
 
       const rect = this.webglCanvas.getBoundingClientRect();
       const ndc = new THREE.Vector2(
@@ -1732,6 +1807,7 @@ class App {
 
   private async importGltfFile(file: File): Promise<void> {
     try {
+      this.statusBarEl.classList.remove('status-dismissed');
       this.selectionInfoEl.textContent = `正在加载 ${file.name} ...`;
       const isCampus = this.sceneManager.activePreset === 'campus';
       const loaded = await this.modelLoader.loadFromFile(file, {
@@ -1745,12 +1821,14 @@ class App {
       this.markSceneGeometryDirty();
     } catch (err) {
       console.error('Failed to load glTF/GLB:', err);
+      this.statusBarEl.classList.remove('status-dismissed');
       this.selectionInfoEl.textContent = `导入失败: ${(err as Error).message}`;
     }
   }
 
   private selectObject(obj: THREE.Object3D | null): void {
     this.selectedObject = obj;
+    this.appEl.classList.toggle('has-selection', obj !== null);
     if (obj) {
       this.transformControls.attach(obj);
     } else {
@@ -1768,12 +1846,24 @@ class App {
   }
 
   private updateSelectionLabel(): void {
+    const mobile = isMobileViewport();
+
     if (this.loadingMessage) {
+      this.statusBarEl.classList.remove('status-dismissed');
       this.selectionInfoEl.textContent = this.loadingMessage;
       return;
     }
 
     if (!this.selectedObject) {
+      if (mobile) {
+        this.statusBarEl.classList.toggle('status-dismissed', this.statusIdleDismissed);
+        const sceneShort = this.sceneManager.activePreset === 'campus' ? '室外园区' : '室内工坊';
+        this.selectionInfoEl.textContent =
+          `${sceneShort} · 单指旋转 · 双指缩放/平移 · 轻点选物体`;
+        return;
+      }
+
+      this.statusBarEl.classList.remove('status-dismissed');
       const modeHint =
         this.activePipeline === 'hybrid'
           ? `WebGPU 混合光追就绪 (${this.hybridRenderer.getAdapterName()}) | `
@@ -1790,8 +1880,15 @@ class App {
         `${sceneHint}${modeHint}左键拖拽旋转视角，滚轮缩放，右键平移，支持拖入 .glb / .gltf`;
       return;
     }
+
+    this.statusBarEl.classList.remove('status-dismissed');
     const p = this.selectedObject.position;
     const s = this.selectedObject.scale;
+    if (mobile) {
+      this.selectionInfoEl.textContent =
+        `已选中: ${this.selectedObject.name || 'Object'} (${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)})`;
+      return;
+    }
     const hint =
       this.activePipeline !== 'raster' && !this.selectedObject.userData.isMainLight
         ? ' | 拖拽时实时光栅预览，松手自动重建 BVH'
@@ -1810,6 +1907,22 @@ class App {
     this.renderer.setSize(w, h);
     this.pathTraceRenderer.resetAccumulation(false);
     this.hybridRenderer.resetHistory(false);
+
+    const nowMobile = isMobileViewport();
+    if (nowMobile !== this.wasMobileLayout) {
+      this.wasMobileLayout = nowMobile;
+      if (nowMobile) {
+        this.perfHud.setCollapsed(true, false);
+        this.gui.close();
+        this.appEl.classList.remove('gui-open');
+      } else {
+        this.perfHud.setCollapsed(false, false);
+        this.gui.open();
+        this.appEl.classList.add('gui-open');
+        this.statusIdleDismissed = false;
+      }
+      this.updateSelectionLabel();
+    }
   };
 
   private animate = (): void => {

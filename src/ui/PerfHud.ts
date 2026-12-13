@@ -12,6 +12,9 @@ export interface PerfStats {
 }
 
 export class PerfHud {
+  private rootEl: HTMLElement;
+  private toggleEl: HTMLButtonElement;
+  private miniFpsEl: HTMLElement;
   private fpsEl: HTMLElement;
   private msEl: HTMLElement;
   private resEl: HTMLElement;
@@ -31,8 +34,13 @@ export class PerfHud {
   private currentFps = 0;
   private fpsHistory: number[] = [];
   private readonly maxHistory = 70;
+  private collapsed = false;
+  private onToggleCallback?: (collapsed: boolean) => void;
 
-  constructor() {
+  constructor(options?: { initialCollapsed?: boolean; onToggle?: (collapsed: boolean) => void }) {
+    this.rootEl = document.getElementById('perf-hud')!;
+    this.toggleEl = document.getElementById('perf-hud-toggle') as HTMLButtonElement;
+    this.miniFpsEl = document.getElementById('hud-mini-fps')!;
     this.fpsEl = document.getElementById('stat-fps')!;
     this.msEl = document.getElementById('stat-ms')!;
     this.resEl = document.getElementById('stat-res')!;
@@ -44,6 +52,32 @@ export class PerfHud {
     this.badgeEl = document.getElementById('hud-mode-badge')!;
     this.graphCanvas = document.getElementById('fps-graph') as HTMLCanvasElement;
     this.graphCtx = this.graphCanvas.getContext('2d')!;
+    this.onToggleCallback = options?.onToggle;
+
+    this.toggleEl.addEventListener('click', () => {
+      this.setCollapsed(!this.collapsed, true);
+    });
+
+    if (options?.initialCollapsed) {
+      this.setCollapsed(true, false);
+    }
+  }
+
+  public isCollapsed(): boolean {
+    return this.collapsed;
+  }
+
+  public setCollapsed(collapsed: boolean, notify = false): void {
+    if (this.collapsed === collapsed) return;
+    this.collapsed = collapsed;
+    this.rootEl.classList.toggle('collapsed', collapsed);
+    this.toggleEl.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    if (!collapsed) {
+      this.drawGraph();
+    }
+    if (notify) {
+      this.onToggleCallback?.(collapsed);
+    }
   }
 
   public update(stats: PerfStats): void {
@@ -63,9 +97,13 @@ export class PerfHud {
       if (this.fpsHistory.length > this.maxHistory) {
         this.fpsHistory.shift();
       }
-      this.drawGraph();
+      if (!this.collapsed) {
+        this.drawGraph();
+      }
 
-      this.fpsEl.textContent = `${this.currentFps.toFixed(1)}`;
+      const fpsText = this.currentFps.toFixed(1);
+      this.fpsEl.textContent = fpsText;
+      this.miniFpsEl.textContent = `${fpsText} FPS`;
       this.msEl.textContent = `${this.smoothFrameMs.toFixed(2)} ms`;
       this.resEl.textContent = stats.resText ?? `${stats.width} × ${stats.height}`;
       this.trisEl.textContent = this.formatNumber(stats.triangles);

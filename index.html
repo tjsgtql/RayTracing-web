@@ -2,7 +2,12 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0d0f14" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <title>Three.js Ray Tracing Demo</title>
   </head>
   <body>
@@ -12,56 +17,78 @@
 
       <!-- Performance & Telemetry HUD -->
       <div id="perf-hud" class="hud-panel">
-        <div class="hud-title">
-          <span>PERFORMANCE</span>
-          <span id="hud-mode-badge" class="badge">RASTER</span>
-        </div>
-        <div class="hud-grid">
-          <span class="label">FPS</span><span id="stat-fps" class="value">--</span>
-          <span class="label">Frame Time</span><span id="stat-ms" class="value">-- ms</span>
-          <span class="label">Resolution</span><span id="stat-res" class="value">--</span>
-          <span class="label">Triangles</span><span id="stat-tris" class="value">--</span>
-          <span class="label">Draw Calls</span><span id="stat-calls" class="value">--</span>
-          <span class="label">Geometries</span><span id="stat-geos" class="value">--</span>
-          <span class="label">Samples</span><span id="stat-spp" class="value">--</span>
-          <span class="label">BVH Build</span><span id="stat-bvh" class="value">--</span>
-        </div>
-        <canvas id="fps-graph" width="210" height="36"></canvas>
-      </div>
-
-      <!-- Top Toolbar -->
-      <div id="toolbar" class="hud-panel">
-        <div class="tool-group">
-          <button id="btn-scene-campus" class="tool-btn active-scene" title="切换到 1:1 真实比例室外园区 Demo (默认自动载入 campus_park.glb)">室外园区</button>
-          <button id="btn-scene-studio" class="tool-btn" title="切换到室内 Cornell 光照工坊 Demo">室内工坊</button>
-        </div>
-        <div class="tool-divider"></div>
-        <div class="tool-group">
-          <button id="btn-mode-raster" class="tool-btn" title="切换到 WebGL2 光栅化渲染">光栅化</button>
-          <button id="btn-mode-pathtrace" class="tool-btn active-pt" title="切换到 WebGL2 路径追踪 + SVGF">路径追踪</button>
-          <button id="btn-mode-hybrid" class="tool-btn" title="切换到 WebGPU 实时混合光追 (G-Buffer + Shadow/AO/GI + SVGF)">混合光追</button>
-          <button id="btn-mode-ddgi" class="tool-btn" title="切换到 WebGPU DDGI 实时动态光照探针 (八面体 Irradiance + 切比雪夫防漏光 + 无限次反弹)">DDGI 探针</button>
-          <button id="btn-mode-lumen" class="tool-btn" title="切换到 WebGPU 低成本 Lumen (屏幕空间探针 + SSRT/BVH 混合追踪 + 空间共享 + L2 SH 收集)">Lumen Lite</button>
-        </div>
-        <div class="tool-divider"></div>
-        <div class="tool-group">
-          <button id="btn-translate" class="tool-btn active" title="移动 (W)">移动</button>
-          <button id="btn-rotate" class="tool-btn" title="旋转 (E)">旋转</button>
-          <button id="btn-scale" class="tool-btn" title="缩放 (R)">缩放</button>
-          <button id="btn-deselect" class="tool-btn" title="取消选中 (Esc)">取消</button>
-        </div>
-        <div class="tool-divider"></div>
-        <div class="tool-group">
-          <button id="btn-import-gltf" class="tool-btn primary">导入 glTF</button>
-          <button id="btn-load-default" class="tool-btn" title="载入默认园区模型 (campus_park.glb)">导入默认模型</button>
-          <input id="file-gltf-input" type="file" accept=".gltf,.glb" style="display: none" />
-          <button id="btn-reset-scene" class="tool-btn" title="重置当前场景">重置</button>
+        <button
+          id="perf-hud-toggle"
+          type="button"
+          class="hud-title"
+          aria-expanded="true"
+          title="点击展开或折叠性能面板"
+        >
+          <span class="hud-title-text">PERFORMANCE</span>
+          <span id="hud-mini-fps" class="hud-mini-fps">-- FPS</span>
+          <span class="hud-title-right">
+            <span id="hud-mode-badge" class="badge">RASTER</span>
+            <span class="hud-chevron" aria-hidden="true">▾</span>
+          </span>
+        </button>
+        <div class="hud-body">
+          <div class="hud-grid">
+            <span class="label">FPS</span><span id="stat-fps" class="value">--</span>
+            <span class="label">Frame Time</span><span id="stat-ms" class="value">-- ms</span>
+            <span class="label">Resolution</span><span id="stat-res" class="value">--</span>
+            <span class="label">Triangles</span><span id="stat-tris" class="value">--</span>
+            <span class="label">Draw Calls</span><span id="stat-calls" class="value">--</span>
+            <span class="label">Geometries</span><span id="stat-geos" class="value">--</span>
+            <span class="label">Samples</span><span id="stat-spp" class="value">--</span>
+            <span class="label">BVH Build</span><span id="stat-bvh" class="value">--</span>
+          </div>
+          <canvas id="fps-graph" width="210" height="36"></canvas>
         </div>
       </div>
 
-      <!-- Bottom Help & Selection Bar -->
-      <div id="status-bar" class="hud-panel">
-        <span id="selection-info">未选中物体（左键点击物体选中，支持拖入 .glb / .gltf 文件）</span>
+      <!-- Bottom Dock Wrapper (transparent via display:contents on desktop, bottom flex stack on mobile) -->
+      <div id="bottom-dock">
+        <!-- Bottom Help & Selection Bar -->
+        <div id="status-bar" class="hud-panel">
+          <span id="selection-info">未选中物体（左键点击物体选中，支持拖入 .glb / .gltf 文件）</span>
+        </div>
+
+        <!-- Top Toolbar (Bottom Dock on Mobile) -->
+        <div id="toolbar" class="hud-panel">
+          <div class="tool-group tool-group-scene">
+            <button id="btn-scene-campus" class="tool-btn active-scene" title="切换到 1:1 真实比例室外园区 Demo (默认自动载入 campus_park.glb)">室外园区</button>
+            <button id="btn-scene-studio" class="tool-btn" title="切换到室内 Cornell 光照工坊 Demo">室内工坊</button>
+          </div>
+          <div class="tool-divider"></div>
+          <div class="tool-group tool-group-pipeline">
+            <button id="btn-mode-raster" class="tool-btn" title="切换到 WebGL2 光栅化渲染">光栅化</button>
+            <button id="btn-mode-pathtrace" class="tool-btn active-pt" title="切换到 WebGL2 路径追踪 + SVGF">路径追踪</button>
+            <button id="btn-mode-hybrid" class="tool-btn" title="切换到 WebGPU 实时混合光追 (G-Buffer + Shadow/AO/GI + SVGF)">混合光追</button>
+            <button id="btn-mode-ddgi" class="tool-btn" title="切换到 WebGPU DDGI 实时动态光照探针 (八面体 Irradiance + 切比雪夫防漏光 + 无限次反弹)">DDGI 探针</button>
+            <button id="btn-mode-lumen" class="tool-btn" title="切换到 WebGPU 低成本 Lumen (屏幕空间探针 + SSRT/BVH 混合追踪 + 空间共享 + L2 SH 收集)">Lumen Lite</button>
+          </div>
+          <div class="tool-divider"></div>
+          <div class="tool-group tool-group-transform">
+            <button id="btn-translate" class="tool-btn active" title="移动 (W)">移动</button>
+            <button id="btn-rotate" class="tool-btn" title="旋转 (E)">旋转</button>
+            <button id="btn-scale" class="tool-btn" title="缩放 (R)">缩放</button>
+            <button id="btn-delete-selected" class="tool-btn danger mobile-only-btn" title="删除选中物体 (Del)">删除</button>
+            <button id="btn-deselect" class="tool-btn" title="取消选中 (Esc)">取消</button>
+          </div>
+          <div class="tool-divider"></div>
+          <div class="tool-group tool-group-actions">
+            <button id="btn-import-gltf" class="tool-btn primary">
+              <span class="desktop-label">导入 glTF</span>
+              <span class="mobile-label">导入</span>
+            </button>
+            <button id="btn-load-default" class="tool-btn" title="载入默认园区模型 (campus_park.glb)">
+              <span class="desktop-label">导入默认模型</span>
+              <span class="mobile-label">默认模型</span>
+            </button>
+            <input id="file-gltf-input" type="file" accept=".gltf,.glb" style="display: none" />
+            <button id="btn-reset-scene" class="tool-btn" title="重置当前场景">重置</button>
+          </div>
+        </div>
       </div>
 
       <!-- Drag & Drop Overlay -->
